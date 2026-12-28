@@ -56,6 +56,7 @@ function report(meter, account, interrupted = false) {
   const threadShare = percent(tokens, meter.thread);
   if (threadShare) parts.push('占会话 ' + threadShare);
   parts.push(contextText(meter));
+  if (meter.guard) parts.push(meter.guard);
   if (meter.conflict) parts.push('本机计数有差异，采用宿主合计');
   if (meter.identityConflict) return parts.join(' · ') + ' · 会话身份来源冲突，未关联订阅';
   if (account.mismatch) return parts.join(' · ') + ' · CLI 身份来源冲突，未关联订阅';

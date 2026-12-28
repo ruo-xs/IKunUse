@@ -1,0 +1,9 @@
+{
+  "models": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2"],
+  "aliases": {},
+  "downgrades": {
+    "gpt-5.4": ["gpt-5.4-mini", "gpt-5.4-nano"],
+    "gpt-5.4-mini": ["gpt-5.4-nano"]
+  },
+  "locks": {}
+}

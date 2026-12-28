@@ -1,5 +1,6 @@
 'use strict';
-const { transcript, attempts, selectMeter, defaultDir, history } = require('./meter.cjs');
+const { transcript, attempts, selectMeter, defaultDir, history, ownerKey } = require('./meter.cjs');
+const { observe, guard } = require('./guard.cjs');
 const { readAccount } = require('./account.cjs');
 const { report, verified } = require('./report.cjs');
 const { device, display, pairing, sync } = require('./sync.cjs');
@@ -27,13 +28,24 @@ async function handle(event, dir = defaultDir(), read = readAccount) {
   if (!['PostModelRequest','Stop','Interrupt'].includes(name)) return {};
   let local = {};
   try { local = attempts(event, dir); } catch { /* transcript is independent of storage */ }
-  if (name === 'PostModelRequest') return {};
+  if (name === 'PostModelRequest') {
+    try { observe(event, dir); } catch { /* The host log is independent. */ }
+    return {};
+  }
   const interrupted = name === 'Interrupt';
+  const trace = { requests:[], selections:[event.selected_model] };
   const [record, account] = await Promise.all([
-    transcript(event).catch(() => ({})),
+    transcript(event,trace).catch(() => ({})),
     read(interrupted ? 1400 : 9500).catch(() => ({ error: '账户查询失败' }))
   ]);
   const meter = selectMeter(record, local);
+  if (!meter.mismatch) {
+    trace.window = meter.contextWindow;
+    try {
+      const summary = guard(event, dir, trace, verified(meter,account) ? ownerKey(account) : null);
+      meter.guard = typeof summary === 'string' ? summary : '模型核验不可用';
+    } catch { meter.guard = '模型核验不可用'; }
+  }
   if (meter.tokens != null && verified(meter, account)) {
     let saved;
     try { saved = history(dir, account, { event, meter }); } catch { /* The footer still works. */ }

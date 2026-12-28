@@ -87,7 +87,7 @@ test('服务离线时照常显示轮末统计，服务恢复后补传并跨进�
   const file=join(a,'session.jsonl');
   fs.writeFileSync(file,[
     {type:'session_meta',payload:{id:'chat',creator_user_id:account.userId,creator_account_id:account.accountId}},
-    {type:'token_usage_record',payload:{thread_id:'chat',turn_id:'one',turn_token_usage:{total_tokens:127}}},
+    {type:'token_usage_record',payload:{thread_id:'chat',turn_id:'one',model:'local-model-test',turn_token_usage:{total_tokens:127}}},
     {type:'response_item',payload:{text:'PRIVATE_TEXT'}}
   ].map(x=>JSON.stringify(x)).join('\n'));
   const event={session_id:'chat',turn_id:'one',hook_event_name:'Stop',transcript_path:file};
@@ -97,6 +97,7 @@ test('服务离线时照常显示轮末统计，服务恢复后补传并跨进�
   await open(app,port);
   const online=await handle(event,a,async()=>account);
   assert.match(online.systemMessage,/已同步/);
+  assert.ok(fs.readFileSync(join(a,'meter.sqlite')).includes('local-model-test'));
   await new Promise(resolve=>app.close(resolve));
   const restarted=server(dir).app;
   t.after(()=>restarted.close());
@@ -104,7 +105,7 @@ test('服务离线时照常显示轮末统计，服务恢复后补传并跨进�
   const report=await sync(b,account,query);
   assert.deepEqual(report.history.map(r=>r.tokens),[127]);
   const bytes=fs.readFileSync(join(dir,'hub','meter.sqlite'));
-  for(const s of ['PRIVATE_TEXT',account.userId,account.accountId,'chat']) assert.ok(!bytes.includes(s));
+  for(const s of ['local-model-test','PRIVATE_TEXT',account.userId,account.accountId,'chat']) assert.ok(!bytes.includes(s));
 });
 test('账户切换、配对密钥不符及证书不符不会上传用量',async t=>{
   const {a,b,file}=await setup(t);

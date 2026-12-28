@@ -19,6 +19,7 @@ function total(usage) {
 const key = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 const defaultDir = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'ikunuse');
 const retention = 7 * 86400000;
+const turnKey = event => key([event.session_id, event.thread_id || event.session_id, event.turn_id, event.agent_id || null]);
 
 function withDb(dir, action) {
   if (!dir || !isAbsolute(dir)) return {};
@@ -34,7 +35,7 @@ function withDb(dir, action) {
 // Device-local fallback for hosts with no transcript or a delayed flush.
 // No prompt, response text, account identifier or plain thread ID is retained.
 function attempts(event, dir) {
-  const turn = key([event.session_id, event.thread_id || event.session_id, event.turn_id, event.agent_id || null]);
+  const turn = turnKey(event);
   return withDb(dir, db => {
     db.exec('CREATE TABLE IF NOT EXISTS attempts (turn TEXT, request TEXT, tokens INTEGER, ts INTEGER, PRIMARY KEY(turn,request))');
     if (event.hook_event_name === 'PostModelRequest') {
@@ -100,7 +101,7 @@ function history(dir, account, entry) {
 
 // Bound I/O even for multi-gigabyte chats. The first line carries the owner,
 // the most recent records near EOF carry the cumulative counters.
-function readLines(path) {
+function readLines(path, trace) {
   const fd = openSync(path, 'r');
   try {
     const { size } = fstatSync(fd);
@@ -110,6 +111,7 @@ function readLines(path) {
     };
     const limit = 8 * 1024 * 1024;
     if (size <= limit) return chunk(0, size).split('\n');
+    if (trace) trace.partial = true;
     const header = chunk(0, 1024 * 1024).split('\n', 1)[0];
     return [header, ...chunk(size - limit, limit).split('\n').slice(1)];
   } finally { closeSync(fd); }
@@ -117,13 +119,13 @@ function readLines(path) {
 
 // Only accept a host-supplied aggregate keyed by BOTH thread and turn.
 // Never difference consecutive account snapshots, nor reuse the preceding turn.
-async function transcript(event) {
+async function transcript(event, trace) {
   const path = event.transcript_path;
   if (typeof path !== 'string' || !isAbsolute(path)) return {};
   const result = {};
   let active;
   const thread = event.thread_id || event.session_id;
-  for (const line of readLines(path)) {
+  for (const line of readLines(path,trace)) {
     if (!/token_usage_record|session_meta|task_started|token_count|turn_context|compacted/.test(line)) continue;
     let entry;
     try { entry = JSON.parse(line.trimStart()); } catch { continue; }
@@ -146,13 +148,26 @@ async function transcript(event) {
     const compacted = entry.type === 'compacted' || (entry.type === 'event_msg' && p.type === 'context_compacted');
     if (!request && !started && !snapshot && !compacted && entry.type !== 'turn_context') continue;
     // Anonymous snapshots belong to the last explicitly identified thread and turn.
-    if ((request || threadId != null) && threadId !== thread) {
+    const agent = p.agent_id ?? p.agentId;
+    if (((request || threadId != null) && threadId !== thread) || (agent != null && agent !== event.agent_id)) {
       active = null;
       continue;
     }
     if (turnId != null || request || started || entry.type === 'turn_context') active = turnId;
     if (active !== event.turn_id) continue;
 
+    const info = snapshot ? p.info : p;
+    const size = count(info?.model_context_window ?? info?.modelContextWindow);
+    if (trace) {
+      if (started || entry.type === 'turn_context') {
+        if (started) trace.partial = false;
+        trace.baseline ??= p.model;
+        trace.selections.push(p.selected_model);
+        trace.effort ??= p.effort;
+      }
+      if (request) trace.requests.push({ model:p.model, id:p.response_id ?? p.responseId });
+      if (size) trace.initialWindow ??= size;
+    }
     if (started || (p.model && result.model && p.model !== result.model)) {
       result.contextWindow = null;
       result.contextUsed = null;
@@ -162,8 +177,6 @@ async function transcript(event) {
       result.contextUsed = null;
       continue;
     }
-    const info = snapshot ? p.info : p;
-    const size = count(info?.model_context_window ?? info?.modelContextWindow);
     if (size) {
       if (result.contextWindow && result.contextWindow !== size) result.contextUsed = null;
       result.contextWindow = size;
@@ -198,4 +211,4 @@ function selectMeter(record, local) {
 }
 
 module.exports = { count, total, attempts, transcript, selectMeter, defaultDir, history,
-  key, ownerKey, withDb, ensureHistory, mergeTurn, retention };
+  key, turnKey, ownerKey, withDb, ensureHistory, mergeTurn, retention };

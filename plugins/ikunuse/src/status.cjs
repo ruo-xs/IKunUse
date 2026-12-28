@@ -3,17 +3,22 @@ const { readAccount } = require('./account.cjs');
 const { accountText, percent } = require('./report.cjs');
 const { history, defaultDir } = require('./meter.cjs');
 const { device, display } = require('./sync.cjs');
+const { modelHistory } = require('./guard.cjs');
 
 readAccount().then(account => {
   console.log(accountText(account));
   if (process.argv.includes('--history')) {
     console.log('本机',display(device(defaultDir())));
     const rows = history(defaultDir(), account);
+    const checks = modelHistory(defaultDir(),account);
     if (!rows.length) console.log('本机近 7 天没有当前账号的已核验记录。');
     for (const row of rows) {
       console.log(new Date(row.ts).toLocaleString('zh-CN'), '会话', row.session.slice(0,8),
         '轮次', row.turn.slice(0,8), ['合计','估算','已知部分'][row.observed], row.tokens, 'token',
         '占当时账户累计', percent(row.tokens, row.lifetime) || '不可用');
+      for (const check of checks.filter(c => c.turn === row.turn && c.session === row.session)) {
+        console.log('  模型锁定码',check.scope,check.model || '未知',check.summary);
+      }
     }
   }
   if (!account.limits && account.lifetime == null) process.exitCode = 1;

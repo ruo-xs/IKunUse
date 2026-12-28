@@ -36,6 +36,68 @@ function fixture(dir, entries) {
   return { ...stop, transcript_path:file };
 }
 
+const start = (size,turn_id='t') => ({type:'event_msg',payload:{type:'task_started',turn_id,model_context_window:size}});
+const context = model => ({type:'turn_context',payload:{turn_id:'t',model}});
+const usage = (size,last,fields={}) => ({type:'event_msg',payload:{type:'token_count',info:{
+  model_context_window:size,last_token_usage:{total_tokens:last},total_token_usage:{total_tokens:900000}
+},...fields}});
+
+test('上下文使用最新请求与有效窗口，独立于本轮及会话累计',async t=>{
+  const dir=temp(t);
+  const event=fixture(dir,[meta,start(16000),context('model-a'),usage(16000,1000),
+    record(55000,{usage:{total_tokens:2000},thread_token_usage:{total_tokens:900000}}),usage(20000,2000)]);
+  const {systemMessage}=await handle(event,dir,read);
+  assert.match(systemMessage,/本轮 55,000 token/);
+  assert.match(systemMessage,/model-a 上下文约 2,000 \/ 20,000 token（10%）/);
+});
+test('最后请求记录先于用量快照落盘，缓存和推理不重复累加',async t=>{
+  const event=fixture(temp(t),[start(8000),usage(8000,1000),record(12000,{model:'model-b',
+    usage:{input_tokens:2500,cached_input_tokens:2000,output_tokens:500,reasoning_output_tokens:250}})]);
+  const meter=await transcript(event);
+  assert.match(report(meter,{}),/model-b 上下文约 3,000 \/ 8,000 token（37.5%）/);
+});
+test('切换模型、交错线程与不同轮次的计数不污染当前上下文',async t=>{
+  const event=fixture(temp(t),[start(10000,'previous'),usage(10000,9000),start(20000),context('old'),
+    usage(20000,15000),context('new'),usage(32000,4000),usage(500,100,{turn_id:'other'}),
+    usage(64000,50000,{thread_id:'child'}),record(100,{thread_id:'child',usage:{total_tokens:50}}),
+    usage(64000,20000)]);
+  assert.match(report(await transcript(event),{}),/new 上下文约 4,000 \/ 32,000 token（12.5%）/);
+});
+test('压缩后清空旧占用，新的驼峰格式快照可在中断时显示',async t=>{
+  const dir=temp(t);
+  const entries=[start(8000),context('model-a'),usage(8000,7000),{type:'compacted',payload:{}}];
+  assert.match(report(await transcript(fixture(dir,entries)),{}),/上下文上限 8,000 token（占用未知）/);
+  const event=fixture(dir,[...entries,{type:'event_msg',payload:{type:'token_count',info:{
+    modelContextWindow:16000,lastTokenUsage:{totalTokens:800}
+  }}}]);
+  const output=await handle({...event,hook_event_name:'Interrupt'},dir,async()=>({error:'离线'}));
+  assert.match(output.systemMessage,/中断.*上下文约 800 \/ 16,000 token（5%）.*离线/);
+});
+test('未知窗口、未知用量和超限计数均不伪造百分比',async t=>{
+  const dir=temp(t);
+  const meter=await transcript(fixture(dir,[start(10000,'previous'),usage(10000,9000),context('new'),
+    record(4000),usage(0,500)]));
+  assert.match(report(meter,{}),/上下文上限未知/);
+  assert.match(report(await transcript(fixture(dir,[start(10000),record(20)])),{}),/上下文上限 10,000 token（占用未知）/);
+  assert.match(report(await transcript(fixture(dir,[start(10000),usage(10000,11000)])),{}),/超出上限/);
+});
+test('窗口调整后不能继续用旧请求的占用，仅额度变化时保留原值',async t=>{
+  const dir=temp(t);
+  const entries=[start(10000),usage(10000,8000)];
+  const update=size=>({type:'event_msg',payload:{type:'token_count',info:{model_context_window:size},rate_limits:{}}});
+  assert.match(report(await transcript(fixture(dir,[...entries,update(10000)])),{}),/8,000 \/ 10,000 token（80%）/);
+  assert.match(report(await transcript(fixture(dir,[...entries,update(16000)])),{}),/上限 16,000 token（占用未知）/);
+});
+test('其他线程或轮次之后的匿名快照需等待明确的当前轮标记',async t=>{
+  const dir=temp(t);
+  for (const other of [{thread_id:'child',turn_id:'t'},{turn_id:'other'}]) {
+    const entries=[start(10000),usage(10000,3000),usage(10000,7000,other),usage(10000,9000)];
+    assert.equal((await transcript(fixture(dir,entries))).contextUsed,3000);
+    entries.push(usage(10000,4500,{thread_id:'session-a',turn_id:'t'}),usage(10000,5500));
+    assert.equal((await transcript(fixture(dir,entries))).contextUsed,5500);
+  }
+});
+
 test('只计一次缓存和推理 token，缺失值不当作 0', () => {
   assert.equal(total({ input_tokens:80, cached_input_tokens:50, output_tokens:20, reasoning_output_tokens:5 }), 100);
   assert.equal(total({ totalTokens:0 }), 0);

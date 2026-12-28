@@ -2,12 +2,22 @@
 const { count } = require('./meter.cjs');
 const { missingIdentity } = require('./identity.cjs');
 const fmt = n => n.toLocaleString('en-US');
-function percent(tokens, total) {
+function percent(tokens, total, digits = 6) {
   if (count(tokens) == null || !count(total) || tokens > total) return null;
   if (tokens === 0) return '0%';
   const value = tokens / total * 100;
-  if (value < 0.000001) return '<0.000001%';
-  return Number(value.toFixed(6)) + '%';
+  if (value < 10 ** -digits) return '<' + (10 ** -digits) + '%';
+  return Number(value.toFixed(digits)) + '%';
+}
+
+function contextText(meter) {
+  const model = typeof meter.model === 'string' && /^[\w.:/-]{1,100}$/.test(meter.model) ? meter.model + ' ' : '';
+  const size = count(meter.contextWindow);
+  const used = count(meter.contextUsed);
+  if (!size) return model + '上下文上限未知';
+  if (used === null) return model + '上下文上限 ' + fmt(size) + ' token（占用未知）';
+  const share = percent(used,size,2) || '超出上限';
+  return model + '上下文约 ' + fmt(used) + ' / ' + fmt(size) + ' token（' + share + '）';
 }
 
 function windows(limits) {
@@ -45,6 +55,7 @@ function report(meter, account, interrupted = false) {
   parts.push(tokens === null ? '本轮 token 不可用' : prefix + fmt(tokens) + ' token');
   const threadShare = percent(tokens, meter.thread);
   if (threadShare) parts.push('占会话 ' + threadShare);
+  parts.push(contextText(meter));
   if (meter.conflict) parts.push('本机计数有差异，采用宿主合计');
   if (meter.identityConflict) return parts.join(' · ') + ' · 会话身份来源冲突，未关联订阅';
   if (account.mismatch) return parts.join(' · ') + ' · CLI 身份来源冲突，未关联订阅';

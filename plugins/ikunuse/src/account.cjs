@@ -77,7 +77,7 @@ function readAccount(timeout = 9500, launch = executable) {
       finish();
     });
     send({ id: 0, method: 'initialize', params: {
-      clientInfo: { name: 'ikunuse', version: '1.1.1' }, capabilities: { experimentalApi: true }
+      clientInfo: { name: 'ikunuse', version: '1.2.0' }, capabilities: { experimentalApi: true }
     } });
   });
 }

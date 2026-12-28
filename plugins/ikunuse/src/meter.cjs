@@ -124,7 +124,7 @@ async function transcript(event) {
   let active;
   const thread = event.thread_id || event.session_id;
   for (const line of readLines(path)) {
-    if (!/token_usage_record|session_meta|task_started|token_count|turn_context/.test(line)) continue;
+    if (!/token_usage_record|session_meta|task_started|token_count|turn_context|compacted/.test(line)) continue;
     let entry;
     try { entry = JSON.parse(line.trimStart()); } catch { continue; }
     const p = entry?.payload;
@@ -138,21 +138,56 @@ async function transcript(event) {
         result.provider = provider;
       }
     }
-    if (entry.type === 'turn_context' || (entry.type === 'event_msg' && p.type === 'task_started')) {
-      active = p.turn_id ?? p.turnId;
+    const turnId = p.turn_id ?? p.turnId;
+    const threadId = p.thread_id ?? p.threadId ?? p.session_id ?? p.sessionId;
+    const started = entry.type === 'event_msg' && p.type === 'task_started';
+    const request = entry.type === 'token_usage_record';
+    const snapshot = entry.type === 'event_msg' && p.type === 'token_count';
+    const compacted = entry.type === 'compacted' || (entry.type === 'event_msg' && p.type === 'context_compacted');
+    if (!request && !started && !snapshot && !compacted && entry.type !== 'turn_context') continue;
+    // Anonymous snapshots belong to the last explicitly identified thread and turn.
+    if ((request || threadId != null) && threadId !== thread) {
+      active = null;
+      continue;
     }
-    if (entry.type === 'token_usage_record') {
-      active = (p.thread_id || p.threadId || p.session_id || p.sessionId) === thread ? (p.turn_id ?? p.turnId) : null;
-      if (active !== event.turn_id) continue;
+    if (turnId != null || request || started || entry.type === 'turn_context') active = turnId;
+    if (active !== event.turn_id) continue;
+
+    if (started || (p.model && result.model && p.model !== result.model)) {
+      result.contextWindow = null;
+      result.contextUsed = null;
+    }
+    if (p.model) result.model = p.model;
+    if (compacted) {
+      result.contextUsed = null;
+      continue;
+    }
+    const info = snapshot ? p.info : p;
+    const size = count(info?.model_context_window ?? info?.modelContextWindow);
+    if (size) {
+      if (result.contextWindow && result.contextWindow !== size) result.contextUsed = null;
+      result.contextWindow = size;
+    }
+    // A single request measures the live context. Turn and thread totals count repeated inputs.
+    if (request) {
+      result.contextUsed = total(p.usage);
       const tokens = total(p.turn_token_usage ?? p.turnTokenUsage);
       if (tokens !== null) {
         result.tokens = tokens;
         result.thread = total(p.thread_token_usage ?? p.threadTokenUsage);
       }
     }
-    if (entry.type === 'event_msg' && p.type === 'token_count' &&
-        active === event.turn_id && (p.rate_limits || p.rateLimits)) result.limits = p.rate_limits ?? p.rateLimits;
+    if (snapshot) {
+      const last = info?.last_token_usage ?? info?.lastTokenUsage;
+      if (last) result.contextUsed = total(last);
+      if (p.rate_limits || p.rateLimits) result.limits = p.rate_limits ?? p.rateLimits;
+    }
   }
+  if (event.model && result.model && event.model !== result.model) {
+    result.contextWindow = null;
+    result.contextUsed = null;
+  }
+  result.model = event.model || result.model;
   return result;
 }
 

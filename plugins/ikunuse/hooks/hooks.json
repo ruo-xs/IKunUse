@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
+            "timeout": 14,
+            "statusMessage": "正在统计本轮用量"
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

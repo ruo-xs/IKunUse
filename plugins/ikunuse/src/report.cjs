@@ -1,0 +1,72 @@
+'use strict';
+const { count } = require('./meter.cjs');
+const { missingIdentity } = require('./identity.cjs');
+const fmt = n => n.toLocaleString('en-US');
+function percent(tokens, total) {
+  if (count(tokens) == null || !count(total) || tokens > total) return null;
+  if (tokens === 0) return '0%';
+  const value = tokens / total * 100;
+  if (value < 0.000001) return '<0.000001%';
+  return Number(value.toFixed(6)) + '%';
+}
+
+function windows(limits) {
+  return ['primary', 'secondary'].map((slot, i) => {
+    const w = limits?.[slot];
+    const used = w?.usedPercent ?? w?.used_percent;
+    if (!Number.isFinite(used) || used < 0) return;
+    const mins = w.windowDurationMins ?? w.window_minutes;
+    const label = !count(mins) ? ['主窗口', '次窗口'][i] :
+      mins === 10080 ? '周额度' : mins % 60 ? mins + '分钟额度' : mins / 60 + '小时额度';
+    const reset = w.resetsAt ?? w.resets_at;
+    const date = new Date(reset * 1000);
+    const when = count(reset) && Number.isFinite(date.getTime()) ?
+      '（' + date.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23' }) + ' 重置）' : '';
+    return label + '已用 ' + used + '%' + when;
+  }).filter(Boolean).join(' · ');
+}
+
+function accountText(account) {
+  return [account.plan, count(account.lifetime) !== null ? '账户累计 ' + fmt(account.lifetime) + ' token' : '账户累计不可用',
+    windows(account.limits) || '订阅额度不可用', account.error || missingIdentity('CLI ',account)].filter(Boolean).join(' · ');
+}
+
+function verified(meter, account) {
+  return !meter.mismatch && !meter.identityConflict && !account.mismatch && (!meter.provider || meter.provider === 'openai') &&
+    !!meter.accountId && !!meter.userId &&
+    meter.accountId === account.accountId && meter.userId === account.userId;
+}
+
+function report(meter, account, interrupted = false) {
+  const parts = [interrupted ? 'IKunUse 中断' : 'IKunUse'];
+  if (meter.mismatch) return parts[0] + ' · 会话标识不匹配，未统计';
+  const tokens = count(meter.tokens);
+  const prefix = meter.partial ? '本轮已知部分 ' : meter.observed ? '本轮本机估算 ' : '本轮 ';
+  parts.push(tokens === null ? '本轮 token 不可用' : prefix + fmt(tokens) + ' token');
+  const threadShare = percent(tokens, meter.thread);
+  if (threadShare) parts.push('占会话 ' + threadShare);
+  if (meter.conflict) parts.push('本机计数有差异，采用宿主合计');
+  if (meter.identityConflict) return parts.join(' · ') + ' · 会话身份来源冲突，未关联订阅';
+  if (account.mismatch) return parts.join(' · ') + ' · CLI 身份来源冲突，未关联订阅';
+  if (meter.provider && meter.provider !== 'openai') return parts.join(' · ') + ' · 非 OpenAI 提供方，未关联订阅';
+  if (meter.userId && account.userId && meter.userId !== account.userId)
+    return parts.join(' · ') + ' · 登录账户与会话不符（用户 ID 不同），未关联订阅';
+  if (meter.accountId && account.accountId && meter.accountId !== account.accountId)
+    return parts.join(' · ') + ' · 登录账户与会话不符（工作区 ID 不同），未关联订阅';
+  const fallback = windows(meter.limits);
+  if (!verified(meter, account)) {
+    const reasons = [missingIdentity('会话',meter), missingIdentity('CLI ',account), account.error];
+    parts.push(reasons.filter(Boolean).join('、') + '，未计算账户占比');
+    if (fallback) parts.push('会话快照 ' + fallback);
+    return parts.join(' · ');
+  }
+  const ratio = percent(tokens, account.lifetime);
+  if (ratio) {
+    parts.push('占账户累计 ' + ratio + '（快照 ' + fmt(account.lifetime) + '，可能延迟）');
+  } else if (tokens !== null) parts.push(count(account.lifetime) == null ? '账户累计不可用' : '账户累计占比待同步');
+  const current = windows(account.limits);
+  parts.push(current || (fallback ? '会话快照 ' + fallback : '订阅额度不可用'));
+  if (account.error) parts.push(account.error);
+  return parts.join(' · ');
+}
+module.exports = { report, accountText, percent, windows, verified };

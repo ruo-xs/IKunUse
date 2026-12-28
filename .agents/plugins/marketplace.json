@@ -1,0 +1,20 @@
+{
+  "name": "ikun-local",
+  "interface": {
+    "displayName": "IKunUse 本地插件"
+  },
+  "plugins": [
+    {
+      "name": "ikunuse",
+      "source": {
+        "source": "local",
+        "path": "./plugins/ikunuse"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

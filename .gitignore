@@ -1,0 +1,13 @@
+dist/
+.tmp/
+node_modules/
+*.sqlite*
+*.jsonl
+pair.json
+sync.json
+*.key
+/*.png
+*.pem
+*.crt
+.env
+.env.*

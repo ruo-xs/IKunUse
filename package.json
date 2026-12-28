@@ -1,0 +1,20 @@
+{
+  "name": "ikunuse",
+  "private": true,
+  "version": "1.1.1",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.cjs",
+    "usage": "node plugins/ikunuse/src/status.cjs",
+    "history": "node --no-warnings plugins/ikunuse/src/status.cjs --history",
+    "device": "node --no-warnings scripts/devices.cjs device",
+    "hub:init": "node --no-warnings scripts/devices.cjs init",
+    "hub": "node --no-warnings scripts/devices.cjs hub",
+    "pair": "node --no-warnings scripts/devices.cjs pair",
+    "unpair": "node --no-warnings scripts/devices.cjs unpair",
+    "devices": "node --no-warnings scripts/devices.cjs devices",
+    "pack": "node scripts/pack.cjs"
+  }
+}

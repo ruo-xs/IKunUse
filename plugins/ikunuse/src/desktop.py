@@ -133,7 +133,8 @@ class Floating(QWidget):
         self.app=app
         self.pinned=True
         self.fixed=None
-        self.setWindowTitle('IKunUse · 用量悬浮窗')
+        version=QApplication.applicationVersion()
+        self.setWindowTitle('IKunUse'+(' v'+version if version else '')+' · 用量悬浮窗')
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(362,309)
@@ -152,6 +153,14 @@ class Floating(QWidget):
         self.face.setMouseTracking(True)
         self.face.mousePressEvent=self.drag
         self.logo=icon('logo','white')
+        if version:
+            badge=QLabel('v'+version,self.face)
+            badge.setFont(font(11,True,True))
+            badge.setGeometry(119,16,41,20)
+            badge.setAlignment(CENTER)
+            badge.setStyleSheet('background:#efefff;color:#524cd5;border-radius:6px')
+            badge.setToolTip(badge.text())
+            badge.setText(badge.fontMetrics().elidedText(badge.text(),Qt.ElideRight,badge.width()-4))
         button(self.face,'history','按会话查看历史用量',self.open_history).move(225,11)
         self.pin=button(self.face,'pin','取消置顶',self.toggle_pin,PURPLE)
         self.pin.move(257,11)
@@ -230,10 +239,10 @@ class Floating(QWidget):
         rows=self.app.sessions.get(self.active(),[])
         r=rows[0] if rows else {}
         self.logo.paint(p,20,15,23,23)
-        text(p,51,10,78,32,'IKunUse',17,INK,True,num=True)
+        text(p,51,10,68,32,'IKunUse',17,INK,True,num=True)
         status=task_status(r) if r else ('连接中' if not data else '无数据')
-        box(p,135,17,7,7,4,TEAL if r else '#efa343')
-        text(p,148,10,70,22,status,11,MUTED)
+        box(p,168,23,7,7,4,TEAL if r else '#efa343')
+        text(p,180,15,45,22,status,11,MUTED)
         text(p,20,52,145,20,'本轮用量  /  token',12,MUTED)
         text(p,174,52,143,20,'占账户累计（估算）' if r.get('state')=='active' else '占账户累计',12,MUTED,align=RIGHT)
         n=fmt(r.get('tokens'))
@@ -630,6 +639,11 @@ class Desktop:
 def create_app():
     app=QApplication(sys.argv)
     app.setApplicationName('IKunUse')
+    try:
+        manifest=Path(__file__).resolve().parents[1]/'plugin.json'
+        app.setApplicationVersion(json.loads(manifest.read_text(encoding='utf-8-sig'))['version'])
+    except (OSError,ValueError,KeyError,TypeError):
+        app.setApplicationVersion('')
     app.setOrganizationName('IKunUse')
     app.setWindowIcon(icon('logo','white'))
     app.setFont(font(13))

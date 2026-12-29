@@ -1,4 +1,5 @@
 """Run with python -B test/desktop_smoke.py. Only synthetic rows are used."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -8,6 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'plugins'/'ikunuse'/'s
 from desktop import Qt, Desktop, create_app, session_quota
 from PySide6.QtCore import QPoint
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 app=create_app()
 ui=Desktop()
@@ -21,6 +23,10 @@ rows=[dict(session=k,turn=str(i),tokens=1000+i,ts=now-i*30000,state='done',share
 data=dict(rows=rows,week=dict(left=69,reset=reset),checked=now)
 ui.render(data)
 ui.show_float()
+version=json.loads((Path(__file__).resolve().parents[1]/'package.json').read_text(encoding='utf-8'))['version']
+assert 'v'+version in ui.floating.windowTitle()
+badge=next(b for b in ui.floating.face.findChildren(QLabel) if b.toolTip()=='v'+version)
+assert badge.isVisible() and badge.text()==badge.fontMetrics().elidedText(badge.toolTip(),Qt.ElideRight,badge.width()-4)
 ui.floating.open_history()
 app.processEvents()
 assert ui.history.table.rowCount()==4 and len(ui.sessions)==2

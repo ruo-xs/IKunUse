@@ -36,6 +36,17 @@ assert ui.floating.active()=='22222222'
 ui.history.search.clear()
 ui.history.list.setCurrentRow(0)
 assert ui.history.table.item(0,2).text()=='3,000'
+remote=dict(id='abcd1234',name='第二台设备',online=True,local=False,active=1,left=62,tokens=8100,
+            rows=[dict(rows[0],session='33333333',state='active',tokens=599)])
+ui.render(dict(data,network=dict(status='online',online=2,active=1,devices=[remote])))
+app.processEvents()
+assert ui.floating.height()>309 and ui.history.source.count()==2
+assert not ui.floating.grab().isNull()
+ui.history.source.setCurrentIndex(1)
+assert ui.history.current=='33333333' and ui.history.table.item(0,2).text()=='599'
+assert ui.floating.active()=='22222222' and '62%' in ui.history.period.text()
+ui.render(dict(data,network=dict(status='offline')))
+assert ui.history.remote is None and '33333333' not in ui.history.sessions
 ui.render({'rows':[],'error':'offline'})
 assert ui.floating.active() is None and ui.history.table.rowCount()==0
 if sys.platform=='win32':

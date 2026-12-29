@@ -9,7 +9,7 @@ from PySide6.QtGui import (QPainter, QColor, QFont, QIcon, QPixmap, QLinearGradi
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QLabel,
     QListWidget, QListWidgetItem, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QHeaderView,
-    QAbstractItemView, QToolTip, QLineEdit, QMenu, QStyle, QFrame, QGraphicsDropShadowEffect)
+    QAbstractItemView, QToolTip, QLineEdit, QMenu, QStyle, QFrame, QGraphicsDropShadowEffect, QComboBox)
 
 INK, MUTED, BORDER = '#192239', '#69758c', '#e5e9f2'
 PURPLE, TEAL, LIGHT = '#5954df', '#098877', '#f0efff'
@@ -17,6 +17,8 @@ CENTER = Qt.AlignCenter
 LEFT, RIGHT = Qt.AlignVCenter | Qt.AlignLeft, Qt.AlignVCenter | Qt.AlignRight
 STATES = {'active':'进行中','done':'已完成','interrupted':'已中断','pending':'待核验','unfinished':'未结算','partial':'部分记录'}
 UNSETTLED = ('pending','unfinished')
+NETWORK={'offline':'同步离线 · 自动重连中','connecting':'正在连接同步服务','config':'请检查本机配对文件',
+         'duplicate':'同一设备已连接','dependency':'缺少 ws · 请在项目目录执行 npm ci'}
 ICONS = {
     'history':'<path d="M3 12a9 9 0 1 0 2.5-6.2L3 8M3 3v5h5m4-1v5l3 2"/>',
     'pin':'<path d="m14 3 7 7-2 1-4 4v4l-5-5-5-5h4l4-4zM10 14l-7 7"/>',
@@ -92,6 +94,7 @@ def group(rows):
     return result
 
 def task_status(r):
+    if r['state']=='synced': return '已同步' if not r.get('observed') else '同步估算'
     if r['state']=='done' and r.get('observed'): return '已估算' if r['observed']==1 else '部分记录'
     return STATES[r['state']]
 
@@ -207,6 +210,17 @@ class Floating(QWidget):
     def redraw(self):
         k=self.active()
         self.session.setText((('固定' if self.fixed==k else '会话')+'  '+k[:8]+'   ⌄') if k else '暂无会话')
+        net=self.app.data.get('network')
+        self.peers=[d for d in (net or {}).get('devices',[]) if not d['local'] and d['online']]
+        self.peers.sort(key=lambda d:-d['active'])
+        extra=36+min(3,len(self.peers))*25 if net else 0
+        if self.height()!=309+extra:
+            self.setFixedHeight(309+extra)
+            self.card.resize(338,283+extra)
+            self.face.resize(self.card.size())
+            screen=self.screen().availableGeometry()
+            if self.geometry().bottom()>screen.bottom():
+                self.move(self.x(),max(screen.top(),screen.bottom()-self.height()))
         self.face.update()
 
     def draw(self,event):
@@ -239,6 +253,22 @@ class Floating(QWidget):
         box(p,20,235,297,1,0,BORDER)
         footer=data.get('error') or (when(data['checked'],'%H:%M:%S')+' 更新' if data.get('checked') else '正在读取额度')
         text(p,151,247,137,25,footer,11,MUTED,align=RIGHT)
+        net=data.get('network')
+        if net:
+            box(p,20,280,297,1,0,BORDER)
+            if net['status']!='online':
+                text(p,20,286,297,23,NETWORK.get(net['status'],'同步不可用'),12,MUTED)
+            else:
+                text(p,20,286,147,23,f"在线设备  {net['online']}",12,TEAL,True)
+                text(p,160,286,157,23,f"进行中  {net['active']}  个任务",12,PURPLE,True,RIGHT)
+                for i,d in enumerate(self.peers[:3]):
+                    y=311+25*i
+                    name=d['name'][:6]+' · '+d['id'][:4]
+                    text(p,20,y,120,21,name,11,INK)
+                    tasks=[r for r in d['rows'] if r['state']=='active']
+                    total=sum(r['tokens'] for r in tasks) if all(r['tokens'] is not None for r in tasks) else None
+                    usage=f"{d['active']} 进行中 · {fmt(total)}" if tasks else '7天 · '+fmt(d['tokens'])
+                    text(p,140,y,177,21,usage+' token',11,MUTED,align=RIGHT)
         p.end()
 
 class Sessions(QStyledItemDelegate):
@@ -318,7 +348,7 @@ class Quota(QWidget):
         box(p,0,0,w,100,15,'#f5f6fc')
         split=int(w*.46)
         tokens=[r['tokens'] for r in self.history.rows if r.get('tokens') is not None and r['state'] not in UNSETTLED]
-        text(p,21,13,split-25,22,'本会话已记录用量  /  token',12,MUTED)
+        text(p,21,13,split-25,22,'本会话可见轮次  /  token' if self.history.remote else '本会话已记录用量  /  token',12,MUTED)
         text(p,20,37,split-25,35,fmt(sum(tokens)) if tokens else '—',26,INK,True,num=True)
         pending=sum(r['state'] in UNSETTLED for r in self.history.rows)
         text(p,21,71,split-25,19,f'共 {len(self.history.rows)} 轮 · {len(tokens)} 轮计入'+(f' · {pending} 轮未结算' if pending else ''),11,MUTED)
@@ -361,6 +391,13 @@ class History(QWidget):
         top.addStretch()
         col.addLayout(top)
         col.addSpacing(10)
+        self.source=QComboBox()
+        self.source.setAccessibleName('按设备查看会话')
+        self.source.setStyleSheet('QComboBox{border:1px solid #dfe3ef;border-radius:8px;padding:7px;color:#424b63;background:white}')
+        self.source.currentIndexChanged.connect(self.change_device)
+        col.addWidget(self.source)
+        self.sessions={}
+        self.remote=None
         self.search=QLineEdit()
         self.search.setPlaceholderText('搜索会话编号')
         self.search.setClearButtonEnabled(True)
@@ -377,7 +414,9 @@ class History(QWidget):
         self.list.setMouseTracking(True)
         self.list.currentItemChanged.connect(self.choose)
         col.addWidget(self.list)
-        col.addWidget(label('  本机记录  ·  按最近活动排序',11,MUTED))
+        self.scope=label('',11,MUTED)
+        self.scope.setWordWrap(True)
+        col.addWidget(self.scope)
         main=QVBoxLayout()
         body.addLayout(main,1)
         main.setContentsMargins(27,22,27,18)
@@ -435,6 +474,7 @@ class History(QWidget):
         QShortcut(QKeySequence('Ctrl+F'),self,activated=self.search.setFocus)
 
     def open(self,k):
+        self.source.setCurrentIndex(0)
         self.search.clear()
         self.current=k
         self.redraw()
@@ -445,7 +485,25 @@ class History(QWidget):
     def redraw(self):
         d=self.app.data
         self.stamp.setText(d.get('error') or (when(d['checked'],'%H:%M:%S')+' 额度更新' if d.get('checked') else '正在读取额度'))
+        devices=[p for p in d.get('network',{}).get('devices',[]) if not p['local']]
+        options=[('本机记录',None)]+[(('在线' if p['online'] else '离线')+' · '+p['name'][:7]+' · '+p['id'][:6],p['id']) for p in devices]
+        if options!=[(self.source.itemText(i),self.source.itemData(i)) for i in range(self.source.count())]:
+            previous=self.source.currentData()
+            self.source.blockSignals(True)
+            self.source.clear()
+            for name,uid in options: self.source.addItem(name,uid)
+            self.source.setCurrentIndex(max(0,self.source.findData(previous)))
+            self.source.blockSignals(False)
+        self.source.setVisible(bool(devices))
+        self.remote=next((p for p in devices if p['id']==self.source.currentData()),None)
+        self.sessions=group(self.remote['rows']) if self.remote else self.app.sessions
+        self.scope.setText(('近 7 天已同步 '+fmt(self.remote['tokens'])+' token\n显示全局最近 100 轮中的该设备记录及实时任务') if self.remote else '  本机记录  ·  按最近活动排序')
         self.filter()
+
+    def change_device(self):
+        self.current=None
+        self.search.clear()
+        self.redraw()
 
     def filter(self):
         q=self.search.text().strip().lower()
@@ -454,7 +512,7 @@ class History(QWidget):
         ls.blockSignals(True)
         ls.clear()
         selected=0
-        for k,rows in self.app.sessions.items():
+        for k,rows in self.sessions.items():
             if q not in k: continue
             item=QListWidgetItem()
             item.setData(Qt.UserRole,(k,rows[0]['ts'],len(rows)))
@@ -475,8 +533,8 @@ class History(QWidget):
         keep=self.rows[old]['turn'] if k==self.current and 0<=old<len(self.rows) else None
         self.current=k
         self.heading.setText('会话  '+k[:8] if k else '用量历史')
-        rows=self.app.sessions.get(k,[])
-        self.period.setText(session_quota(rows,self.app.data))
+        rows=self.sessions.get(k,[])
+        self.period.setText(('该设备周剩余快照  '+pct(self.remote.get('left'))) if self.remote else session_quota(rows,self.app.data))
         self.quota.update()
         if rows and rows==self.rows: return
         self.rows=rows
@@ -514,7 +572,8 @@ class History(QWidget):
             movement='跨重置周期，未计算差额'
         previous=''.join(f'  ·  原 {fmt(s["shareTokens"])} token 占 {s["share"]}' for s in r.get('previous',[]))
         self.note.setText('轮次 '+r['turn'][:8]+'   ·   上下文 '+fmt(r.get('used'))+' / '+fmt(r.get('capacity'))+'   ·   '+movement+previous+
-            '\n额度变化包含其他会话与设备，可能延迟。会话消耗仅累计本机该会话各轮已记录的 token。')
+            ('\n远端快照 · 同轮多端上报按首次上报设备归属，额度变化包含其他设备。' if self.remote else
+             '\n额度变化包含其他会话与设备，可能延迟。会话消耗仅累计本机该会话各轮已记录的 token。'))
 
 class Desktop:
     def __init__(self):

@@ -11,6 +11,8 @@ const { device, sync, pair, pairing, config, clientPath } = require('../plugins/
 const { history, withDb, key, retention } = require('../plugins/ikunuse/src/meter.cjs');
 const { handle } = require('../plugins/ikunuse/src/hook.cjs');
 const { initialize, server } = require('../scripts/hub.cjs');
+const { createLive,frame } = require('../plugins/ikunuse/src/live.cjs');
+const { setTimeout:wait } = require('node:timers/promises');
 const account = { userId:'mock-user',accountId:'mock-workspace',lifetime:10000 };
 const localHost = '127.0.0.1';
 const query = {manual:true};
@@ -46,6 +48,86 @@ test('设备 ID 重启后稳定，可改名，两个安装独立',t=>{
   assert.equal(device(a,'工作站').id,id);
   assert.equal(device(a).name,'工作站');
   assert.throws(()=>device(a,'invalid\nlabel'));
+});
+
+async function until(check) {
+  const end=Date.now()+7000;
+  while (!check() && Date.now()<end) await wait(40);
+  assert.ok(check());
+}
+test('WSS 双端实时进度与历史分开、镜像去重、拒绝未核验和切换账户',async t=>{
+  const {a,b}=await setup(t);
+  let av,bv;
+  const ca=createLive(a,v=>av=v), cb=createLive(b,v=>bv=v);
+  t.after(()=>{ca.close();cb.close();});
+  const task={session:key(['s']),turn:key(['t']),tokens:120,used:90,capacity:1000,ts:Date.now(),state:'active',text:'DO_NOT_UPLOAD'};
+  const hidden={...task,session:key(['hidden']),state:'pending'};
+  const expired={...task,session:key(['expired']),state:'done',ts:Date.now()-retention-5000};
+  const view={rows:[task,hidden,expired],week:{left:35}};
+  const packet=frame(pairing(a,account).owner,device(a),view);
+  assert.ok(!packet.includes(hidden.session) && !packet.includes(task.text) && !packet.includes(expired.session));
+  ca.update(account,view);
+  cb.update(account,{rows:[task,{...task,turn:key(['b'])}]});
+  await until(()=>av?.online===2 && bv?.online===2);
+  assert.equal(bv.active,2);
+  const remote=()=>bv.devices.find(d=>!d.local);
+  assert.equal(remote().left,35);
+  assert.equal(remote().tokens,0);
+  assert.equal(remote().rows[0].used,90);
+  assert.equal(remote().rows[0].share,'1.2%');
+  await wait(350);
+  save(a,'s',120,'t');
+  ca.update(account,{rows:[{...task,state:'interrupted'}]});
+  await until(()=>remote().tokens===120);
+  assert.equal(remote().rows.length,1);
+  assert.equal(remote().rows[0].state,'interrupted');
+  let duplicate;
+  const extra=createLive(a,v=>duplicate=v);
+  t.after(()=>extra.close());
+  extra.update(account,view);
+  await until(()=>duplicate?.status==='duplicate');
+  assert.equal(av.status,'online');
+  ca.update({...account,accountId:'other'},view);
+  assert.equal(av,null);
+  await until(()=>bv.online===1);
+  assert.equal(remote().online,false);
+  assert.equal(remote().rows[0].state,'synced');
+  fs.unlinkSync(clientPath(b));
+  cb.update(account,view);
+  assert.equal(bv,null);
+});
+
+test('断线期间写入的轮次在 WSS 连接恢复后自动补传',async t=>{
+  const {a,b,app,port,dir}=await setup(t);
+  await new Promise(resolve=>app.close(resolve));
+  const next=server(dir).app;
+  let view;
+  const client=createLive(a,v=>view=v);
+  t.after(()=>{client.close();next.close();});
+  client.update(account,{rows:[]});
+  await until(()=>view?.status==='offline');
+  save(a,'offline',318);
+  await open(next,port);
+  await wait(2100);
+  client.update(account,{rows:[]});
+  await until(()=>view?.devices?.some(d=>d.tokens===318));
+  const report=await sync(b,account,query);
+  assert.deepEqual(report.history.map(r=>r.tokens),[318]);
+});
+
+test('实时服务拒绝未授权连接和错误的工作区',async t=>{
+  const {file,port}=await setup(t);
+  const {ca,token}=config(file);
+  const WebSocket=require('ws');
+  const connect=secret=>new WebSocket('wss://127.0.0.1:'+port+'/v1/live',{ca,headers:{authorization:'Bearer '+secret}});
+  const denied=connect('wrong');
+  const [error]=await once(denied,'error');
+  assert.match(error.message,/403/);
+  const bad=connect(token);
+  await once(bad,'open');
+  bad.send(JSON.stringify({owner:key(['other']),tasks:[]}));
+  const [code]=await once(bad,'close');
+  assert.equal(code,1008);
 });
 test('两台独立 Node 客户端通过 HTTPS 并发上报四个会话，交叉查询并校验去重',async t=>{
   const {a,b}=await setup(t);

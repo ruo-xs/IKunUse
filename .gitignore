@@ -4,6 +4,7 @@ node_modules/
 *.sqlite*
 *.jsonl
 pair.json
+pair-*.json
 sync.json
 *.key
 /*.png

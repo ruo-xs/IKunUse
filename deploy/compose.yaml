@@ -1,0 +1,22 @@
+services:
+  hub:
+    image: ikunuse-hub:1.7.0
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: ikunuse-hub
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 64
+    user: "${IKUN_UID:?set IKUN_UID}:${IKUN_UID}"
+    volumes:
+      - /var/lib/ikunuse:/data
+    ports:
+      - "8743:8743"
+    logging:
+      options:
+        max-size: "5m"
+        max-file: "2"

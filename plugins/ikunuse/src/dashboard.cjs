@@ -5,6 +5,7 @@ const { createInterface } = require('node:readline');
 const { readAccount } = require('./account.cjs');
 const { defaultDir, ownerKey, withDb, cutoff, history, issue, percent } = require('./meter.cjs');
 const { tasks, quota } = require('./tasks.cjs');
+const { createLive } = require('./live.cjs');
 
 function accountProblem(a) {
   if (a.mismatch) return ['CONFLICT','账户信息冲突'];
@@ -93,17 +94,24 @@ function dashboard(dir, account, checked=Date.now()) {
 // The desktop owns this process. No local HTTP server or listening socket.
 function serve() {
   const dir=defaultDir();
-  let account,checked,busy=false,mtime,previous='';
-  const emit=value=>{
-    const json=JSON.stringify(value);
-    if (json!==previous) { process.stdout.write(json+'\n');previous=json; }
+  let account,checked,busy=false,mtime,previous='',view,network;
+  const publish=()=>{
+    if (!view) return;
+    const json=JSON.stringify(network?{...view,network}:view);
+    if (json!==previous && !process.argv.includes('--relay')) { process.stdout.write(json+'\n');previous=json; }
   };
+  const live=createLive(dir,value=>{network=value;publish();});
+  function emit(value) {
+    view=value;
+    if (value.error) live.close();
+    publish();
+  }
   function tick(force=false) {
     if (!account) return;
     try {
       const path=join(dir,'meter.sqlite');
       const stamp=statSync(path,{throwIfNoEntry:false})?.mtimeMs;
-      if (!force && stamp===mtime) return;
+      if (!force && stamp===mtime && !view?.rows.some(r=>r.state==='active' && Date.now()-r.updated>1800000)) return;
       emit(dashboard(dir,account,checked));
       mtime=stamp;
     } catch(e) { issue(dir,'desktop',e);emit({error:'暂时无法读取用量库',rows:[]});mtime=null; }
@@ -112,17 +120,21 @@ function serve() {
     if (busy) return;
     busy=true;
     try {
+      const previousOwner=ownerKey(account);
       account=await refreshAccount(dir,readAccount,()=>{
         account=null;
         emit({error:'正在重试账户查询',rows:[]});
       });
+      if (ownerKey(account)!==previousOwner) live.close();
       checked=Date.now();
       tick(true);
     }
     finally { busy=false; }
   }
-  createInterface({input:process.stdin}).on('line',()=>refresh()).on('close',()=>process.exit(0));
+  if (!process.argv.includes('--relay'))
+    createInterface({input:process.stdin}).on('line',()=>refresh()).on('close',()=>process.exit(0));
   setInterval(tick,1000);
+  setInterval(()=>{if (view) live.update(account,view);},2000);
   setInterval(refresh,60000);
   refresh();
 }

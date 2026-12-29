@@ -1,0 +1,33 @@
+# IKunUse 自托管同步服务
+
+一台服务只对应一个已核验的用户和工作区。服务端通过 HTTPS 保存近 7 天的轮次摘要，WSS 转发在线状态和实时用量。两者共用 TCP 8743、固定 IPv4 对应的自签名证书和配对密钥。客户端校验证书和 IP。建议在云防火墙仅允许自己的设备出口地址或私网访问此端口。不要把 SSH 登录信息、OpenAI 登录文件或私钥放进项目。
+
+## 首次部署
+
+在已登录的**本机**项目目录取得账户与工作区的组合摘要。只把输出的 64 位摘要用于初始化。
+
+```powershell
+node --no-warnings -e "const {readAccount}=require('./plugins/ikunuse/src/account.cjs');const {ownerKey}=require('./plugins/ikunuse/src/meter.cjs');readAccount().then(a=>{if(a.mismatch||!ownerKey(a))process.exit(1);console.log(ownerKey(a))})"
+```
+
+使用带 Docker 和 Compose 的 Linux 主机，在项目根目录操作。以下为首次部署示例，IP 和摘要需要替换。服务数据保存在容器外的专用目录，已有服务请跳过初始化。
+
+```bash
+set -eu
+useradd --system --user-group --no-create-home --home-dir /var/lib/ikunuse --shell /usr/sbin/nologin ikunuse
+install -d -m 700 -o ikunuse -g ikunuse /var/lib/ikunuse
+printf 'IKUN_UID=%s\n' "$(id -u ikunuse)" > deploy/.env
+docker compose -p ikunuse -f deploy/compose.yaml build
+docker compose -p ikunuse -f deploy/compose.yaml run --rm --no-deps hub init '账户组合摘要' '服务器固定IPv4'
+docker compose -p ikunuse -f deploy/compose.yaml up -d
+docker compose -p ikunuse -f deploy/compose.yaml ps
+```
+
+将 `/var/lib/ikunuse/hub/pair.json` 通过私密渠道复制到每台受信设备的项目目录之外。在客户端执行 `npm ci --ignore-scripts`，然后执行 `npm run pair -- "配对文件路径"`。打开悬浮窗或运行 `npm run live`，使用 `npm run devices` 查询已同步轮次。每台设备应使用独立本机数据库。客户端不需要服务器的 SSH 权限。
+
+## 维护
+
+- 更新代码后使用 `docker compose -p ikunuse -f deploy/compose.yaml up -d --build`。保留 `deploy/.env` 和整个 `/var/lib/ikunuse` 目录。容器重启后，已结算记录保留，实时状态由各端重连恢复。
+- 查看服务日志可用 `docker logs --tail 30 ikunuse-hub`。停止服务可用 `docker compose -p ikunuse -f deploy/compose.yaml stop`。
+- 配对密钥为整组设备共用，持有者可读写该组统计。任一设备丢失、配对文件泄露、服务器固定 IP 变更或证书到期时，先停止服务，妥善隔离旧数据目录，在空目录重新初始化并重新配对所有设备。证书有效期为 365 天。
+- 结束实时连接会清除在线状态。客户端执行 `npm run unpair` 可停止该安装的同步，无法撤销其他配对文件。

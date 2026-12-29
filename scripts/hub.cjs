@@ -7,10 +7,14 @@ const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { count, ensureHistory, mergeTurn, ownerKey, withDb, retention } = require('../plugins/ikunuse/src/meter.cjs');
 const { config, batchSize, labelPattern, hex } = require('../plugins/ikunuse/src/sync.cjs');
+const { attachLive } = require('./live-hub.cjs');
 
 function initialize(dir, account, host, port=8743) {
-  const owner = ownerKey(account);
-  if (!owner || !isIPv4(host) || host === '0.0.0.0' || !Number.isInteger(port) || port < 1 || port > 65535)
+  return initOwner(dir,ownerKey(account),host,port);
+}
+
+function initOwner(dir,owner,host,port) {
+  if (typeof owner!=='string' || !hex.test(owner) || !isIPv4(host) || host === '0.0.0.0' || !Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('需要已登录账户、本机可访问的 IPv4 地址和有效端口');
   const hub = join(dir,'hub');
   fs.mkdirSync(dir,{recursive:true,mode:0o700});
@@ -32,11 +36,13 @@ function initialize(dir, account, host, port=8743) {
   return join(hub,'pair.json');
 }
 
+function validDevice(d) {
+  return typeof d?.id==='string' && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(d.id) &&
+    typeof d.name==='string' && labelPattern.test(d.name) && !!d.name.trim();
+}
+
 function valid(payload,owner) {
-  const d = payload?.device;
-  if (payload?.owner !== owner || typeof d?.id !== 'string' ||
-      !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(d.id) ||
-      typeof d.name !== 'string' || !labelPattern.test(d.name) || !d.name.trim() ||
+  if (payload?.owner !== owner || !validDevice(payload.device) ||
       typeof payload.query !== 'boolean' || typeof payload.filter !== 'string' ||
       !/^(?:[0-9a-f-]{8,36})?$/.test(payload.filter) ||
       !Array.isArray(payload.rows) || payload.rows.length > batchSize) return false;
@@ -56,7 +62,7 @@ function ingest(hub, {owner, device, rows, query, filter}) {
         'CREATE TABLE IF NOT EXISTS origins (owner TEXT,session TEXT,turn TEXT,device TEXT,shared INTEGER,PRIMARY KEY(owner,session,turn))');
       db.exec('DELETE FROM origins WHERE NOT EXISTS (SELECT 1 FROM history h WHERE h.owner=origins.owner AND h.session=origins.session AND h.turn=origins.turn)');
       db.prepare('DELETE FROM devices WHERE seen < ? AND NOT EXISTS (SELECT 1 FROM origins o WHERE o.owner=devices.owner AND o.device=devices.id)').run(Date.now()-retention);
-      db.prepare('INSERT OR REPLACE INTO devices VALUES(?,?,?,?)').run(owner,device.id,device.name,Date.now());
+      if (device) db.prepare('INSERT OR REPLACE INTO devices VALUES(?,?,?,?)').run(owner,device.id,device.name,Date.now());
       const save = mergeTurn(db);
       // A mirrored turn is credited once to its first reporter. Higher-quality
       // totals can correct the row without moving it to another installation.
@@ -94,6 +100,10 @@ function server(dir) {
   const hub = join(dir,'hub');
   const cfg = config(join(hub,'pair.json'));
   const expected = Buffer.from('Bearer ' + cfg.token);
+  const authorized=req=>{
+    const supplied = Buffer.from(req.headers.authorization || '');
+    return supplied.length===expected.length && timingSafeEqual(supplied,expected);
+  };
   const app = https.createServer({
     key:fs.readFileSync(join(hub,'server.key')),cert:cfg.ca,minVersion:'TLSv1.2',
     requestTimeout:10000,headersTimeout:5000
@@ -103,8 +113,7 @@ function server(dir) {
       res.end(JSON.stringify(data));
     };
     if (req.method !== 'POST' || req.url !== '/v1/sync') return end(404);
-    const supplied = Buffer.from(req.headers.authorization || '');
-    if (supplied.length !== expected.length || !timingSafeEqual(supplied,expected)) return end(401);
+    if (!authorized(req)) return end(401);
     try {
       let length=0;
       const chunks=[];
@@ -116,9 +125,13 @@ function server(dir) {
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       if (!valid(payload,cfg.owner)) return end(400);
       end(200,ingest(hub,payload));
+      if (payload.rows.length) live.changed();
     } catch { end(400); }
   });
+  app.maxConnections=128;
+  const live=attachLive(app,cfg.owner,authorized,validDevice,()=>
+    ingest(hub,{owner:cfg.owner,rows:[],query:true,filter:''}));
   return {app,host:cfg.host,port:cfg.port};
 }
 
-module.exports = { initialize, server };
+module.exports = { initialize, initOwner, server };

@@ -1,7 +1,7 @@
 {
   "name": "ikunuse",
   "private": true,
-  "version": "1.6.2",
+  "version": "1.7.0",
   "engines": {
     "node": ">=22.13"
   },
@@ -18,9 +18,13 @@
     "device": "node --no-warnings scripts/devices.cjs device",
     "hub:init": "node --no-warnings scripts/devices.cjs init",
     "hub": "node --no-warnings scripts/devices.cjs hub",
+    "live": "node --no-warnings plugins/ikunuse/src/dashboard.cjs --relay",
     "pair": "node --no-warnings scripts/devices.cjs pair",
     "unpair": "node --no-warnings scripts/devices.cjs unpair",
     "devices": "node --no-warnings scripts/devices.cjs devices",
     "pack": "node scripts/pack.cjs"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
   }
 }

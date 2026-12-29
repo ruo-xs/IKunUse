@@ -98,13 +98,14 @@ function exchange(cfg, body, timeout) {
   });
 }
 
-async function sync(dir, account, { manual=false, filter='', cfg=pairing(dir, account) } = {}) {
+async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account) } = {}) {
   if (!cfg) return null;
   if (cfg.owner !== ownerKey(account)) throw new Error('配对文件与当前登录用户或工作区不匹配');
   const client = device(dir);
   let rows = pending(dir,cfg);
   let accepted = 0, expired = 0;
-  const deadline = Date.now() + (manual ? 30000 : 1300);
+  if (background && !rows.length) return {accepted:0};
+  const deadline = Date.now() + (manual ? 30000 : background ? 8000 : 1300);
   do {
     const timeout = deadline - Date.now();
     if (timeout < 1) throw new Error('同步超时，请稍后重试');

@@ -3,9 +3,11 @@ const { statSync } = require('node:fs');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { readAccount } = require('./account.cjs');
-const { defaultDir, ownerKey, withDb, cutoff, history, issue, percent } = require('./meter.cjs');
+const { defaultDir, ownerKey, withDb, cutoff, history, issue, percent, retention } = require('./meter.cjs');
 const { tasks, quota } = require('./tasks.cjs');
 const { createLive } = require('./live.cjs');
+const { progressReader,windowFor,allocate } = require('./weekly.cjs');
+const { clientPath } = require('./sync.cjs');
 
 function accountProblem(a) {
   if (a.mismatch) return ['CONFLICT','账户信息冲突'];
@@ -35,6 +37,7 @@ function dashboard(dir, account, checked=Date.now()) {
   const problem=accountProblem(account);
   if (problem) return {error:problem[1],rows:[]};
   const owner=ownerKey(account);
+  const localOnly=!statSync(clientPath(dir),{throwIfNoEntry:false});
   const rows=new Map();
   const details=withDb(dir,db=>{
     tasks(db,cutoff(dir));
@@ -55,6 +58,10 @@ function dashboard(dir, account, checked=Date.now()) {
         }
       }
     }
+    if (localOnly) {
+      const attempts=progressReader(db);
+      for (const r of data) if (r.sampled>=Date.now()-retention) r.weekly=windowFor(r,attempts);
+    }
     return data;
   });
   const week=quota(account.limits);
@@ -74,6 +81,7 @@ function dashboard(dir, account, checked=Date.now()) {
       if (h.ts<=r.updated) continue;
       r.state='done';
     }
+    if (r.tokens!==h.tokens) delete r.weekly;
     r.tokens=h.tokens;
     r.ts=Math.max(r.updated||0,h.ts);
     r.share=h.shares.find(s=>s.shareTokens===h.tokens)?.share || percent(h.tokens,h.lifetime);
@@ -88,7 +96,17 @@ function dashboard(dir, account, checked=Date.now()) {
         r.opening>=end.left && r.sampled<=r.startReset*1000 && (r.state==='active'?at:r.updated)<=r.startReset*1000)
       r.delta=Number((r.opening-end.left).toFixed(6));
   }
-  return {week:current,short:quota(account.limits,300),checked:at,rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
+  const result={week:current,short:quota(account.limits,300),checked:at,rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
+  if (localOnly) {
+    const settled=result.rows.filter(r=>['done','interrupted','partial'].includes(r.state) && r.ts>=Date.now()-retention);
+    for (const r of settled) {
+      r.from=r.started;
+      if (r.observed==null || r.observed===2) r.weekly=null;
+    }
+    result.weekly=allocate(settled);
+    for (const r of result.rows) {delete r.weekly;delete r.from;}
+  }
+  return result;
 }
 
 // The desktop owns this process. No local HTTP server or listening socket.

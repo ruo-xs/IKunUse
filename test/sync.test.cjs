@@ -8,10 +8,12 @@ const { once } = require('node:events');
 const { promisify } = require('node:util');
 const { execFile } = require('node:child_process');
 const { device, sync, pair, pairing, config, clientPath } = require('../plugins/ikunuse/src/sync.cjs');
-const { history, withDb, key, retention } = require('../plugins/ikunuse/src/meter.cjs');
+const { history, withDb, key, retention, turnKey } = require('../plugins/ikunuse/src/meter.cjs');
+const { dashboard } = require('../plugins/ikunuse/src/dashboard.cjs');
+const { sample } = require('../plugins/ikunuse/src/tasks.cjs');
 const { handle } = require('../plugins/ikunuse/src/hook.cjs');
 const { initialize, server } = require('../scripts/hub.cjs');
-const { createLive,frame } = require('../plugins/ikunuse/src/live.cjs');
+const { createLive,frame,overview } = require('../plugins/ikunuse/src/live.cjs');
 const { setTimeout:wait } = require('node:timers/promises');
 const account = { userId:'mock-user',accountId:'mock-workspace',lifetime:10000 };
 const localHost = '127.0.0.1';
@@ -40,6 +42,168 @@ async function setup(t) {
   await Promise.all([pair(a,account,file),pair(b,account,file)]);
   return {dir,a,b,file,app,port};
 }
+
+const id=s=>key([s])+key(['same-turn']);
+
+// The two devices use different sessions but intentionally reuse the same turn ID.
+for (const [name,endA,startB,endB,lifetimeA,lifetimeB,ratioA,ratioB,unitsA] of [
+  ['B 先结束',15,5,10,1040000,1035000,'0.961538','2.898551',2272727],
+  ['A 先结束',10,5,15,1025000,1040000,'0.975610','2.884615',2043478],
+  ['同时结束',15,5,15,1040000,1040000,'0.961538','2.884615',1842105],
+  ['完全无重叠',5,10,15,1010000,1040000,'0.990099','2.884615',1000000],
+  ['同时结束但 A 的账户快照延迟',15,5,15,1030000,1040000,'0.970874','2.884615',1842105],
+]) test('双端真实钩子与同步账本：'+name,async t=>{
+  const {a,b}=await setup(t);
+  const base=Date.now()-1200000,reset=Math.floor(base/1000)+86400;
+  let clock=base;
+  t.mock.method(Date,'now',()=>clock);
+  const snapshot=(left,lifetime)=>({...account,lifetime,limits:{
+    secondary:{windowDurationMins:10080,usedPercent:100-left,resetsAt:reset}
+  }});
+  function client(dir,session,lifetime,tokens,ratio) {
+    const file=join(dir,'session.jsonl');
+    const event={session_id:session,turn_id:'same-turn',transcript_path:file};
+    const log=(type,payload)=>fs.appendFileSync(file,JSON.stringify({type,payload,timestamp:new Date(clock).toISOString()})+'\n');
+    log('session_meta',{id:session,creator_user_id:account.userId,creator_account_id:account.accountId});
+    const send=(hook_event_name,extra,account)=>handle({...event,hook_event_name,...extra},dir,async()=>account);
+    let cumulative=0;
+    return {
+      async start(left) {
+        log('event_msg',{type:'task_started',turn_id:event.turn_id});
+        await send('UserPromptSubmit');
+        await sample(dir,turnKey(event),async()=>snapshot(left,1000000));
+      },
+      async progress(total) {
+        const usage={total_tokens:total-cumulative}, response_id='response-'+total;
+        log('token_usage_record',{thread_id:session,turn_id:event.turn_id,response_id,usage,turn_token_usage:{total_tokens:total}});
+        await send('PostModelRequest',{token_usage:usage,response_id,status:'completed'});
+        cumulative=total;
+      },
+      async finish(left) {
+        await this.progress(tokens);
+        const result=await send('Stop',{},snapshot(left,lifetime));
+        assert.match(result.systemMessage,/已同步/);
+        this.check();
+      },
+      replay:()=>send('Stop',{},snapshot(60,2000000)),
+      check(ledger) {
+        const later=snapshot(60,2000000);
+        const rows=history(dir,later);
+        assert.equal(rows.length,1);
+        assert.equal(rows[0].lifetime,lifetime);
+        assert.equal(rows[0].tokens,tokens);
+        assert.equal(rows[0].shares.length,1);
+        const saved=rows[0].shares[0].share;
+        assert.equal(Number.parseFloat(saved).toFixed(6),ratio);
+        assert.equal(dashboard(dir,later).rows[0].share,saved);
+        if (ledger) {
+          // HTTPS can settle before the next desktop frame arrives.
+          const old={session:key([session]),turn:key(['same-turn']),state:'active',ts:rows[0].ts-1,tokens};
+          const peer={...device(dir),tasks:[old]};
+          const view=overview('viewer',ledger,[peer],later);
+          const remote=view.devices.find(d=>d.id===peer.id);
+          assert.equal(remote.rows[0].share,saved);
+          assert.equal(remote.rows[0].lifetime,lifetime);
+          assert.equal(view.active,0);
+          assert.deepEqual(view.weekly.pending,[]);
+          assert.equal(ledger.weekly.shares[id(session)].device,remote.id);
+        }
+      }
+    };
+  }
+  const A=client(a,'A',lifetimeA,10000,ratioA),B=client(b,'B',lifetimeB,30000,ratioB);
+  await A.start(80);
+  clock=base+5*60000;
+  if (endA===5) await A.finish(79);
+  else await A.progress(2000);
+  if (startB===5) await B.start(79);
+  clock=base+10*60000;
+  if (startB===10) await B.start(79);
+  if (endB===10) {
+    await A.progress(5000);
+    await B.finish(76);
+  } else if (endA===10) {
+    await B.progress(15000);
+    await A.finish(76);
+  }
+  clock=base+15*60000;
+  await Promise.all([endA===15 && A.finish(75),endB===15 && B.finish(75)]);
+  clock+=60000;
+  await Promise.all([A.replay(),B.replay()]);
+  const report=await sync(b,account,query);
+  assert.equal(report.history.length,2);
+  A.check(report);
+  B.check(report);
+  assert.deepEqual(report.weekly.totals,[{reset,drop:5000000,unassigned:0}]);
+  assert.equal(report.weekly.shares[id('A')].units,unitsA);
+  assert.equal(report.weekly.shares[id('B')].units,5000000-unitsA);
+});
+
+function complete(dir,s,tokens,end=Date.now()-5000) {
+    const start=end-60000,reset=Math.floor(end/1000)+86400;
+    save(dir,s,tokens);
+    withDb(dir,db=>{
+      require('../plugins/ikunuse/src/tasks.cjs').tasks(db);
+      db.prepare('UPDATE history SET ts=? WHERE session=?').run(end,key([s]));
+      db.prepare(`INSERT INTO tasks(scope,session,turn,owner,started,updated,state,tokens,
+        startOwner,startLeft,startReset,sampled,endLeft,endReset)
+        SELECT ?,session,turn,owner,?,?,'done',tokens,owner,80,?,?,76,? FROM history WHERE session=?`)
+        .run(s,start,end,reset,start,reset,key([s]));
+    });
+    return reset;
+}
+test('中断后相同用量重新结算，缺少快照的补采轮次保留重叠区间',async t=>{
+  const {a,b}=await setup(t);
+  const end=Date.now()-900000;
+  complete(a,'first',100,end);
+  withDb(a,db=>db.exec("UPDATE tasks SET state='interrupted'"));
+  const estimate=async()=> (await sync(a,account,query)).weekly.shares[id('first')];
+  assert.equal((await estimate()).units,4000000);
+  withDb(a,db=>db.exec("UPDATE tasks SET updated=updated+600000,state='done',endLeft=75"));
+  assert.equal((await estimate()).units,5000000);
+  complete(b,'partial',50,end+630000);
+  withDb(b,db=>db.exec("UPDATE tasks SET state='partial',tokens=30; UPDATE history SET observed=2"));
+  await sync(b,account,query);
+  assert.equal((await estimate()).partial,true);
+  assert.equal((await estimate()).units,0);
+});
+
+test('双端周额度补传重算，镜像及再次同步不重复扣减',async t=>{
+  const {a,b}=await setup(t);
+  const end=Date.now()-5000;
+  const reset=complete(a,'outer',100,end);
+  await sync(a,account,{weekly:false});
+  assert.equal((await sync(a,account,query)).weekly.shares[id('outer')].units,4000000);
+  complete(b,'other',300,end);
+  complete(b,'outer',100,end);
+  const result=await sync(b,account,query);
+  const {shares,totals}=result.weekly;
+  assert.equal(shares[id('outer')].units,1000000);
+  assert.equal(shares[id('outer')].device,device(a).id);
+  assert.equal(shares[id('other')].units,3000000);
+  assert.deepEqual(totals,[{reset,drop:4000000,unassigned:0}]);
+  assert.deepEqual((await sync(a,account,query)).weekly,result.weekly);
+  assert.equal((await sync(b,account,query)).accepted,0);
+});
+
+test('WSS 两台设备先后完成，先结束方从等待变为双方一致的周额度分摊',async t=>{
+  const {a,b}=await setup(t);
+  let left,right;
+  const ca=createLive(a,v=>left=v),cb=createLive(b,v=>right=v);
+  t.after(()=>{ca.close();cb.close();});
+  const end=Date.now()-5000;
+  const active={session:key(['slow']),turn:key(['same-turn']),ts:end-30000,started:end-60000,state:'active',tokens:100};
+  complete(a,'fast',100,end);
+  ca.update(account,{rows:[]});
+  cb.update(account,{rows:[active]});
+  await until(()=>left?.weekly?.pending[0]?.[0]===active.started && left.weekly.shares[id('fast')]);
+  await wait(350);
+  complete(b,'slow',300,end);
+  cb.update(account,{rows:[{...active,state:'done',tokens:300,ts:end}]});
+  await until(()=>!left?.weekly?.pending.length && !right?.weekly?.pending.length &&
+    left?.weekly?.shares[id('fast')]?.units===1000000 && right?.weekly?.shares[id('slow')]?.units===3000000);
+  assert.deepEqual(left.weekly.shares,right.weekly.shares);
+});
 
 test('设备 ID 重启后稳定，可改名，两个安装独立',t=>{
   const a=temp(t),b=temp(t);

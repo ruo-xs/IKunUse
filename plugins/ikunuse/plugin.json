@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ikunuse",
-  "version": "1.7.0",
+  "version": "1.8.1",
   "description": "按会话统计每轮订阅用量，支持多设备同步。Windows 首次运行已信任的会话启动钩子时默认设置悬浮窗跟随 ChatGPT，可随时关闭。",
   "extensions": {
     "com.openai": {

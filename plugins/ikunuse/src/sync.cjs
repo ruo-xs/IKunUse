@@ -5,6 +5,7 @@ const { join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isIPv4 } = require('node:net');
 const { withDb, ensureHistory, ownerKey, key, retention, cutoff } = require('./meter.cjs');
+const { progressReader,windowFor } = require('./weekly.cjs');
 
 const batchSize = 100;
 const labelPattern = /^[\p{L}\p{N} _-]{1,32}$/u;
@@ -43,7 +44,7 @@ function pairing(dir, account) {
 
 // Receipts identify the exact row revision that was acknowledged. An update
 // made while an earlier batch is in flight therefore remains eligible for upload.
-function pending(dir, cfg, sent) {
+function pending(dir, cfg, sent, weekly) {
   const target = key([cfg.owner, cfg.ca, cfg.host, cfg.port]);
   return withDb(dir, db => {
     ensureHistory(db,cutoff(dir));
@@ -53,14 +54,31 @@ function pending(dir, cfg, sent) {
       const ack = db.prepare('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?,?,?)');
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const r of sent) ack.run(target,r.session,r.turn,r.ts,r.tokens,r.lifetime,r.observed);
+        for (const r of sent) ack.run(weekly?target+':'+r.revision:target,r.session,r.turn,r.ts,r.tokens,r.lifetime,r.observed);
         db.exec('COMMIT');
       } catch (e) { db.exec('ROLLBACK'); throw e; }
     }
-    return db.prepare('SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed FROM history h ' +
-      'LEFT JOIN receipts r ON r.target=? AND r.session=h.session AND r.turn=h.turn AND r.ts=h.ts ' +
+    const has=table=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+    const details=weekly && has('tasks');
+    const revision=details?'coalesce(t.updated,0)':'0';
+    const rows=db.prepare('SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed,'+revision+' revision ' +
+      (details?',t.scope,t.started,t.updated,t.state,CASE WHEN t.startOwner=h.owner AND t.tokens=h.tokens THEN t.sampled END sampled,t.startLeft opening,t.startReset,t.endLeft closing,t.endReset ':'')+
+      'FROM history h '+(details?'LEFT JOIN tasks t ON t.owner=h.owner AND t.session=h.session AND t.turn=h.turn ':'')+
+      'LEFT JOIN receipts r ON r.target='+ (weekly?"(? || ':' || "+revision+")":"?")+' AND r.session=h.session AND r.turn=h.turn AND r.ts=h.ts ' +
       'AND r.tokens=h.tokens AND r.observed=h.observed AND r.lifetime IS h.lifetime ' +
       'WHERE h.owner=? AND h.ts>=? AND r.turn IS NULL ORDER BY h.ts LIMIT ?').all(target,cfg.owner,Date.now()-retention,batchSize);
+    const attempts=progressReader(db);
+    return rows.map(r=>{
+      const {session,turn,ts,tokens,lifetime,observed,revision}=r;
+      const row={session,turn,ts,tokens,lifetime,observed};
+      if (r.started && r.started<=ts && r.started>=Date.now()-retention && ts-r.started<=retention) row.from=r.started;
+      if (r.updated>=Date.now()-retention && r.updated<=Date.now()+300000 && Math.abs(r.updated-ts)<=retention && ['done','interrupted','partial'].includes(r.state)) {
+        row.until=r.updated;
+        if (r.sampled>=Date.now()-retention) row.weekly=windowFor(r,attempts);
+      }
+      Object.defineProperty(row,'revision',{value:revision});
+      return row;
+    });
   });
 }
 
@@ -98,15 +116,17 @@ function exchange(cfg, body, timeout) {
   });
 }
 
-async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account) } = {}) {
+async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account),weekly=true } = {}) {
   if (!cfg) return null;
   if (cfg.owner !== ownerKey(account)) throw new Error('配对文件与当前登录用户或工作区不匹配');
   const client = device(dir);
-  let rows = pending(dir,cfg);
+  let rows = pending(dir,cfg,null,weekly);
   let accepted = 0, expired = 0;
   if (background && !rows.length) return {accepted:0};
   const deadline = Date.now() + (manual ? 30000 : background ? 8000 : 1300);
   do {
+    // Remain below the original hub's 64 KiB request limit, including progress points.
+    if (rows.length>50 && rows.some(r=>r.weekly)) rows=rows.slice(0,50);
     const timeout = deadline - Date.now();
     if (timeout < 1) throw new Error('同步超时，请稍后重试');
     const result = await exchange(cfg, {
@@ -119,7 +139,9 @@ async function sync(dir, account, { manual=false, filter='', background=false, c
     // Expired rows have reached the hub's retention limit. Future timestamps
     // remain pending. Older valid rows are always sent first.
     const resolved = rows.filter((_,i)=>statuses[i]!=='future');
-    const next = rows.length ? pending(dir,cfg,resolved) : [];
+    // An older hub can acknowledge tokens only. Keep the samples eligible for backfill.
+    weekly &&= result.weeklyVersion===1;
+    const next = rows.length ? pending(dir,cfg,resolved,weekly) : [];
     if (!manual || !next.length || future) return {...result,accepted,expired,future,more:next.length>0};
     rows = next;
   } while (true);

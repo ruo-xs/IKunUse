@@ -31,6 +31,19 @@ ui.floating.open_history()
 app.processEvents()
 assert ui.history.table.rowCount()==4 and len(ui.sessions)==2
 assert '1 个百分点' in session_quota(ui.history.rows,data)
+share=dict(units=250000,tokens=1000,start=now-5000,end=now,reset=reset)
+weekly=dict(shares={'111111110':share},totals=[dict(reset=reset,unassigned=0)])
+ui.render(dict(data,weekly=weekly))
+assert ui.history.table.item(0,6).text()=='≈0.25%'
+for interval in [(now-6000,now-5000),(now, None),(now-10000,now-7000)]:
+    ui.render(dict(data,weekly=dict(weekly,pending=[interval])))
+    assert ui.history.table.item(0,6).text()=='≈0.25%'
+for interval in [(now-1000,None),(now-7000,now-4999),(now-4000,now-2000)]:
+    ui.render(dict(data,weekly=dict(weekly,pending=[interval])))
+    assert ui.history.table.item(0,6).text()=='待结算'
+    assert ui.history.table.item(0,3).text()=='0.1%'
+ui.render(data)
+assert ui.history.table.item(0,6).text()=='—'
 assert not ui.floating.grab().isNull() and not ui.history.grab().isNull()
 QTest.mouseClick(ui.history.chart,Qt.LeftButton,pos=QPoint(110,60))
 assert ui.history.table.currentRow()==3
@@ -42,16 +55,39 @@ assert ui.floating.active()=='22222222'
 ui.history.search.clear()
 ui.history.list.setCurrentRow(0)
 assert ui.history.table.item(0,2).text()=='3,000'
+assert ui.history.device_status.isVisible() and '本机' in ui.history.device_status.text()
+local=dict(id='12345678',name='工作电脑',online=True,local=True,active=0,rows=[])
+ui.render(dict(data,network=dict(status='online',online=1,active=0,devices=[local])))
+assert ui.history.device_status.isVisible() and '在线设备  1 台' in ui.history.device_status.text()
+assert ui.history.source.isVisible() and '工作电脑' in ui.history.source.currentText()
+assert ui.history.source.count()==1 and ui.history.remote is None and ui.history.table.rowCount()==4
 remote=dict(id='abcd1234',name='第二台设备',online=True,local=False,active=1,left=62,tokens=8100,
             rows=[dict(rows[0],session='33333333',state='active',tokens=599)])
-ui.render(dict(data,network=dict(status='online',online=2,active=1,devices=[remote])))
+ui.render(dict(data,network=dict(status='online',online=2,active=1,devices=[local,remote])))
 app.processEvents()
+assert '在线设备  2 台' in ui.history.device_status.text() and ui.history.source.isEnabled()
 assert ui.floating.height()>309 and ui.history.source.count()==2
 assert not ui.floating.grab().isNull()
 ui.history.source.setCurrentIndex(1)
 assert ui.history.current=='33333333' and ui.history.table.item(0,2).text()=='599'
 assert ui.floating.active()=='22222222' and '62%' in ui.history.period.text()
+synced=dict(remote,active=0,rows=[dict(remote['rows'][0],state='synced')])
+remote_share=dict(share,device=remote['id'],tokens=599)
+ledger=dict(weekly,local=local['id'],shares={'333333330':remote_share})
+stale=dict(share,device=local['id'],end=now-1000)
+revised=dict(ledger,shares={'333333330':remote_share,'111111110':stale})
+ui.render(dict(data,rows=[dict(rows[0],updated=now,started=now-4000),*rows[1:]],
+               network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=revised)))
+assert ui.history.table.item(0,6).text()=='待结算'
+assert ui.sessions['11111111'][0]['waiting']
+ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=ledger)))
+assert ui.history.table.item(0,6).text()=='≈0.25%'
+ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=dict(ledger,pending=[[now-1,None]]))))
+assert ui.history.table.item(0,6).text()=='待结算'
+ui.render(dict(data,network=dict(status='online',online=1,active=0,devices=[local,dict(remote,online=False,rows=[])])))
+assert '在线设备  1 台' in ui.history.device_status.text() and '离线' in ui.history.source.currentText()
 ui.render(dict(data,network=dict(status='offline')))
+assert '同步离线' in ui.history.device_status.text() and ui.history.source.count()==1
 assert ui.history.remote is None and '33333333' not in ui.history.sessions
 ui.render({'rows':[],'error':'offline'})
 assert ui.floating.active() is None and ui.history.table.rowCount()==0

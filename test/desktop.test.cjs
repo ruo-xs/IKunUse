@@ -133,6 +133,7 @@ test('启动只采样一次，进度按响应去重，结束按宿主合计，�
   const [done]=rows();
   assert.equal(done.share,'0.31%');
   assert.equal(done.delta,2);
+  assert.equal(dashboard(dir,account(42)).weekly.shares[done.session+done.turn].units,2000000);
   assert.equal(done.state,'done');
   assert.equal(done.used,190);
   await send('Stop',{},account(50));

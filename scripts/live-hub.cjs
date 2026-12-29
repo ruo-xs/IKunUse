@@ -6,11 +6,12 @@ const { hex } = require('../plugins/ikunuse/src/sync.cjs');
 function telemetry(msg) {
   if (!Array.isArray(msg.tasks) || msg.tasks.length>64 ||
       (msg.left!==null && !(Number.isFinite(msg.left) && msg.left>=0 && msg.left<=100))) throw Error();
-  const tasks=msg.tasks.map(({session,turn,tokens,used,capacity,ts,state})=>{
+  const tasks=msg.tasks.map(({session,turn,tokens,used,capacity,ts,state,started})=>{
     if (![session,turn].every(id=>typeof id==='string' && hex.test(id)) ||
         ![tokens,used,capacity].every(n=>n===null || count(n)!==null) ||
         count(ts)===null || ts>Date.now()+300000 || !['active','done','interrupted'].includes(state)) throw Error();
-    return {session,turn,tokens,used,capacity,ts,state};
+    if (started!=null && (!count(started) || started>ts)) throw Error();
+    return {session,turn,tokens,used,capacity,ts,state,started:started>=Date.now()-retention?started:null};
   });
   return {left:msg.left,tasks:tasks.filter(r=>r.ts>=Date.now()-retention)};
 }

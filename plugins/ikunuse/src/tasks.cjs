@@ -21,7 +21,8 @@ function tasks(db, since) {
     state TEXT, tokens INTEGER, used INTEGER, capacity INTEGER,
     startOwner TEXT, startLeft REAL, startReset INTEGER, sampled INTEGER,
     endLeft REAL, endReset INTEGER);
-    CREATE INDEX IF NOT EXISTS task_owner ON tasks(owner,updated)`);
+    CREATE INDEX IF NOT EXISTS task_owner ON tasks(owner,updated);
+    CREATE INDEX IF NOT EXISTS task_turn ON tasks(owner,session,turn)`);
   if (since != null) db.prepare('DELETE FROM tasks WHERE updated < ?').run(since);
 }
 

@@ -63,6 +63,12 @@ test('切换模型、交错线程与不同轮次的计数不污染当前上下�
     usage(64000,20000)]);
   assert.match(report(await transcript(event),{}),/new 上下文约 4,000 \/ 32,000 token（12.5%）/);
 });
+test('缺少已完成模型时保留最新会话模型和对应的上下文',async t=>{
+  const dir=temp(t);
+  const event=fixture(dir,[meta,start(10000),context('old'),context('new'),usage(32000,4000)]);
+  const result=await handle(event,dir,read);
+  assert.match(result.systemMessage,/会话模型 new 上下文约 4,000 \/ 32,000 token（12.5%）.*未取得已完成请求的模型/);
+});
 test('压缩后清空旧占用，新的驼峰格式快照可在中断时显示',async t=>{
   const dir=temp(t);
   const entries=[start(8000),context('model-a'),usage(8000,7000),{type:'compacted',payload:{}}];
@@ -172,12 +178,32 @@ test('空记录、错误会话、超长记录和截断末行均能处理', async
   assert.deepEqual(await handle({turn_id:'bad'},dir,read),{});
   assert.match((await handle({...stop,transcript_path:path.join(dir,'absent')},dir,read)).systemMessage,/不可用/);
 });
-test('中断短超时，离线时使用当轮额度快照，禁止前一轮回填', async t => {
+test('大日志读取完整的会话首行，超限时禁止采用后续身份', async t => {
+  const dir=temp(t);
+  const large=n=>({...meta,payload:{padding:'x'.repeat(n*1024*1024),...meta.payload}});
+  const meter=await transcript(fixture(dir,[large(2),{x:'x'.repeat(7*1024*1024)},record(20)]));
+  assert.equal(meter.userId,account.userId);
+  assert.equal(meter.tokens,20);
+  const over=await transcript(fixture(dir,[large(9),meta,record(30)]));
+  assert.equal(over.userId,undefined);
+  assert.match(report(over,account),/首行超限/);
+});
+test('主线程日志夹带其他线程头时隔离外部身份、用量与匿名快照', async t => {
+  const foreign={...meta,payload:{id:'b',creator_user_id:'other'}};
+  const meter=await transcript(fixture(temp(t),[meta,record(42),foreign,record(99,{thread_id:'b'}),
+    start(9000),usage(9000,3000)]));
+  assert.equal(meter.userId,account.userId);
+  assert.equal(meter.tokens,42);
+  assert.ok(!meter.contextUsed);
+});
+test('中断留出登录查询时间，离线时使用当轮额度快照，禁止前一轮回填', async t => {
   const dir = temp(t);
   const limits = {type:'event_msg',payload:{type:'token_count',rate_limits:{primary:{used_percent:5,window_minutes:300}}}};
   const event = fixture(dir,[meta,record(2),limits]);
   const output = await handle({...event,hook_event_name:'Interrupt'},dir,async timeout => {
-    assert.ok(timeout < 2000); return {error:'账户查询超时'};
+    const hook=require('../plugins/ikunuse/hooks/hooks.json').hooks.Interrupt[0].hooks[0];
+    assert.ok(timeout >= 4500 && timeout + 2000 <= hook.timeout*1000);
+    return {error:'账户查询超时'};
   });
   assert.match(output.systemMessage,/中断.*超时.*快照.*5%/);
   assert.doesNotMatch((await handle({...event,turn_id:'later'},dir,async()=>({}))).systemMessage,/5%/);
@@ -198,7 +224,7 @@ test('真实子进程协议可处理乱序、通知和部分接口失败', async
   assert.equal(result.userId,'u');
   assert.equal(result.limits,undefined);
   assert.equal(result.accountId,undefined);
-  assert.equal(result.error,undefined);
+  assert.equal(result.error,'备用身份接口不可用');
 });
 test('查询超时和进程启动失败时返回可读状态', async () => {
   assert.match((await readAccount(80,()=>[process.execPath,'-e','setInterval(()=>{},2000)'])).error,/超时/);
@@ -311,6 +337,10 @@ test('CLI 身份不全时通过唯一活动登录补齐，成功后可记入账�
 });
 test('拒绝含糊的活动登录、来源冲突及不可访问的工作区',()=>{
   const active=activeLogin.sessions[1];
+  assert.equal(snapshot(login,null,null,null,{sessions:[]}).error,'未找到活动登录');
+  assert.equal(snapshot(login,null,null,null,{sessions:[active,active]}).error,'存在多个活动登录');
+  assert.match(snapshot(login,null,null,null,{sessions:[{...active,workspaces:[
+    {accountId:'workspace1',canAccessWithSession:false}]}]}).error,/工作区不可访问/);
   for (const candidate of [
     {sessions:[]}, {sessions:[active,active]}, {...activeLogin,activeSessionId:'old'},
     {sessions:[{...active,isActive:false}]},
@@ -330,6 +360,41 @@ test('拒绝含糊的活动登录、来源冲突及不可访问的工作区',()=
   assert.equal(snapshot({...login,workspaceRouting:{chatgpt_account_id:'a'}}).accountId,'a');
   assert.equal(snapshot({...login,workspace_routing:{chatgptAccountId:'a'}}).accountId,'a');
   assert.equal(snapshot({...login,workspaceRouting:{chatgptAccountId:'a',chatgpt_account_id:'b'}}).mismatch,true);
+});
+test('两台设备同时核验，用量或额度接口卡住不阻塞活动登录',async()=>{
+  const mock=`const replies=[{},${JSON.stringify(login)},{accountId:'workspace1'},
+    {summary:{lifetimeTokens:88}},${JSON.stringify(activeLogin)}];
+    require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+      const {id}=JSON.parse(line);
+      if(id!=null && id!==Number(process.argv[1])) console.log(JSON.stringify({id,result:replies[id]}))
+    })`;
+  const clients=await Promise.all(['2','3'].map(skip=>readAccount(1000,()=>[process.execPath,'-e',mock,skip])));
+  for (const cli of clients) {
+    assert.equal(cli.userId,account.userId);
+    assert.equal(cli.accountId,account.accountId);
+    assert.equal(cli.error,'用量查询超时');
+  }
+  assert.equal(clients[0].lifetime,88);
+  assert.equal(clients[1].lifetime,undefined);
+});
+test('主查询临时失败只重试一次，丢弃上一次的工作区和用量，不暴露原始错误',async()=>{
+  const mock=`require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+    const {id}=JSON.parse(line);
+    if(id===0)console.log(JSON.stringify({id,result:{}}));
+    if(id===3)for(const msg of process.argv[1]==='1' ?
+      [{id:2,result:{accountId:'old'}},{id:3,result:{summary:{lifetimeTokens:77}}},{id:1,error:{code:-32603,message:'private'}}] :
+      [{id:1,result:{account:{type:'chatgpt'},userId:'u',workspaceRouting:{chatgptAccountId:'new'}}},{id:2,result:{}},{id:3,result:{}}])
+      console.log(JSON.stringify(msg))
+  })`;
+  let runs=0;
+  const cli=await readAccount(3000,()=>[process.execPath,'-e',mock,String(++runs)]);
+  assert.equal(runs,2);
+  assert.equal(cli.accountId,'new');
+  assert.equal(cli.lifetime,undefined);
+  runs=0;
+  const failed=await readAccount(3000,()=>{runs++;return [process.execPath,'-e',mock,'1']});
+  assert.equal(runs,2);
+  assert.deepEqual(failed,{error:'登录身份查询失败'});
 });
 test('备用登录查询无响应时及时返回已获取的用量',async()=>{
   const mock = `require('node:readline').createInterface({input:process.stdin}).on('line',line=>{

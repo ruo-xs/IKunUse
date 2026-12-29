@@ -10,11 +10,12 @@ const { withDb, retention } = require('../plugins/ikunuse/src/meter.cjs');
 
 const A = 'gpt-5.4', B = 'gpt-5.4-mini', C = 'gpt-6.3-astra';
 const account = {userId:'alice',accountId:'team',lifetime:1000};
-function setup(t) {
+function setup(t,matching=true) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'ikun-guard-'));
   t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
   const event = {session_id:'thread-one',turn_id:'t1',hook_event_name:'Stop'};
-  function config(value) { fs.writeFileSync(path.join(dir,'models.json'),JSON.stringify(value)); }
+  function config(value) { fs.writeFileSync(path.join(dir,'models.json'),JSON.stringify({matching,...value})); }
+  if (matching) config({});
   function post(model,response_id,extra={}) {
     return handle({...event,hook_event_name:'PostModelRequest',model,response_id,status:'completed',
       prompt:'SECRET_PROMPT',token_usage:{total_tokens:10},...extra},dir,async()=>assert.fail('unexpected read'));
@@ -39,13 +40,111 @@ function setup(t) {
   return {dir,post,stop,config,history:()=>modelHistory(dir,account)};
 }
 
-test('界面选择缺失时只报告观察结果，轮末 model 不能证明用户选择',async t=>{
+test('默认暂停匹配，保留两个原始模型名和用量，显式开启才应用规则',async t=>{
+  const {stop,post,config,history}=setup(t,false);
+  await post(A,null,{hook_event_name:'UserPromptSubmit'});
+  const text=await stop([A,B],{selected_model:A});
+  assert.ok(text.includes('使用模型 '+A+' / 实际模型 '+B));
+  assert.match(text,/本轮 20 token.*占账户累计 2%/);
+  assert.doesNotMatch(text,/疑似|降级|切换|一致|核验|未收录/);
+  const scope=history()[0].scope;
+  config({aliases:{alias:B},locks:{[scope]:A}});
+  assert.match(await stop(['alias'],{turn_id:'t2'}),/实际模型 alias/);
+  config({matching:true});
+  assert.match(await stop([B],{turn_id:'t3'}),/疑似模型降级/);
+  config({matching:false});
+  assert.doesNotMatch(await stop([A],{turn_id:'t4'}),/较上轮|一致|降级/);
+});
+
+test('没有发送事件时核对轮初配置，轮末 model 不能证明用户选择',async t=>{
   const {stop}=setup(t);
   const result=await stop([A,A],{model:A});
-  assert.match(result,/无法核验所选模型.*未见切换（2 次）/);
-  assert.doesNotMatch(result,/模型一致/);
+  assert.match(result,/与轮初模型一致（2\/2）/);
+  assert.doesNotMatch(result,/所选模型/);
   assert.match(await stop([A,A],{selected_model:A}),/与所选模型一致（2\/2）/);
   assert.match(await stop([B],{selected_model:A,model:B}),/疑似模型降级.*gpt-5.4-mini/);
+});
+
+test('发送时和请求前模型自动采集，不保存提示词，不重复记录用量',async t=>{
+  const {post,stop,dir}=setup(t);
+  for (const hook_event_name of ['UserPromptSubmit','PreModelRequest']) {
+    assert.deepEqual(await post(A,null,{hook_event_name}),{});
+  }
+  await post(A,'r0');
+  const result=await stop(null);
+  assert.match(result,/本轮本机估算 10 token.*上下文.*使用模型 gpt-5\.4 \/ 实际模型 gpt-5\.4/);
+  assert.doesNotMatch(result,/所选模型|失败或取消|与发送时模型一致|（1\/1）|gpt-5\.4 上下文/);
+  assert.ok(!fs.readFileSync(path.join(dir,'meter.sqlite')).includes('SECRET_PROMPT'));
+});
+
+test('每轮重建发送基准，隔离并行线程与代理，轮末配置不能覆盖完成请求',async t=>{
+  const {post,stop}=setup(t);
+  const hook_event_name='UserPromptSubmit';
+  await post(A,null,{hook_event_name});
+  for (const other of [{session_id:'another'},{thread_id:'another'},{agent_id:'sub'},{turn_id:'next'}])
+    await post(B,null,{hook_event_name,...other});
+  const result=await stop([B],{model:A,baseline:B});
+  assert.match(result,/使用模型 gpt-5\.4 \/ 实际模型 gpt-5\.4-mini.*最后完成请求 gpt-5.4-mini，轮末模型 gpt-5.4.*疑似模型降级.*发送时 gpt-5.4 → gpt-5.4-mini/);
+  assert.match(await stop([B],{turn_id:'next',baseline:B}),/使用模型 gpt-5\.4-mini \/ 实际模型 gpt-5\.4-mini/);
+});
+
+test('发送和最终模型同名时保留中途切换及恢复提醒',async t=>{
+  const {post,stop,history}=setup(t);
+  await post(A,null,{hook_event_name:'UserPromptSubmit'});
+  const pair='使用模型 '+A+' / 实际模型 '+A;
+  const text=await stop([A,B,A]);
+  assert.ok(text.includes(pair));
+  assert.match(text,/第 2 次疑似模型降级.*模型切换.*1\/3 次偏离.*已恢复/);
+  assert.ok(history()[0].summary.includes(pair));
+});
+
+test('只有请求前、发送或轮末模型时明确来源，不误报完成',async t=>{
+  const {post,stop}=setup(t);
+  assert.match(await stop(null,{model:C}),/轮末模型 gpt-6.3-astra.*未取得已完成请求的模型/);
+  await post(A,null,{hook_event_name:'UserPromptSubmit'});
+  assert.match(await stop(null),/使用模型 gpt-5\.4 \/ 实际模型 未知.*未取得已完成请求的模型/);
+  await post(B,null,{hook_event_name:'PreModelRequest'});
+  const result=await stop(null,{hook_event_name:'Interrupt'});
+  assert.match(result,/请求前模型 gpt-5.4-mini.*未取得已完成请求的模型/);
+  assert.doesNotMatch(result,/一致|降级|失败或取消/);
+});
+
+test('没有发送记录和日志时按首次请求前的模型比对，重试不覆盖基准',async t=>{
+  const {post,stop}=setup(t);
+  for (const m of [A,B]) await post(m,null,{hook_event_name:'PreModelRequest'});
+  await post(B,'r1');
+  assert.match(await stop(null),/gpt-5.4-mini 上下文.*疑似模型降级.*首次请求前 gpt-5.4 → gpt-5.4-mini/);
+});
+
+test('发送模型冲突时不能宣称核对通过，手动锁定优先于自动基准',async t=>{
+  const {post,stop,history,config}=setup(t);
+  for (const m of [A,B]) await post(m,null,{hook_event_name:'UserPromptSubmit'});
+  const text=await stop([A]);
+  assert.match(text,/发送时模型记录冲突/);
+  assert.doesNotMatch(text,/模型一致/);
+  config({locks:{[history()[0].scope]:A}});
+  await post(B,null,{hook_event_name:'UserPromptSubmit',turn_id:'next'});
+  assert.match(await stop([B],{turn_id:'next',baseline:B}),/模型不一致.*锁定 gpt-5.4 → gpt-5.4-mini/);
+});
+
+test('请求前观察到其他模型但没有完成凭据时不宣称全部一致',async t=>{
+  const {post,stop}=setup(t);
+  for (const m of [A,B]) await post(m,null,{hook_event_name:'PreModelRequest'});
+  await post(A,'r0');
+  const result=await stop(null);
+  assert.match(result,/gpt-5.4 上下文.*请求前另见 gpt-5.4-mini.*未确认完成/);
+  assert.doesNotMatch(result,/模型一致|降级/);
+});
+
+test('损坏的规则不能隐藏轮末模型或把旧日志的窗口附给其他模型',async t=>{
+  const {post,stop,config}=setup(t);
+  config({models:false});
+  assert.match(await stop(null,{model:A}),/轮末模型 gpt-5.4.*模型配置无效/);
+  await post(A,'r0');
+  await post(B,'r1');
+  const result=await stop([A]);
+  assert.match(result,/gpt-5.4-mini 上下文上限未知.*模型配置无效/);
+  assert.doesNotMatch(result,/8,000/);
 });
 
 test('双来源响应去重，切换后恢复仍标出偏离请求与原有用量',async t=>{
@@ -66,7 +165,7 @@ test('无日志时逐请求回退，失败重试与中断不记作已完成模�
   await post(C,'two');
   await post(A,'three');
   const text=await stop(null,{hook_event_name:'Interrupt'});
-  assert.match(text,/中断.*无法核验所选模型.*模型切换.*1\/3.*已恢复.*2 次失败或取消/);
+  assert.match(text,/中断.*gpt-5.4 上下文.*模型切换.*1\/3.*已恢复.*2 次失败或取消/);
   assert.doesNotMatch(text,/降级/);
 });
 
@@ -78,9 +177,9 @@ test('已核验账户的锁、别名与降级表仅在本机本会话生效',asy
   assert.match(await a.stop(['fast'],{turn_id:'t2'}),/与锁定模型一致/);
   assert.match(await a.stop([C],{turn_id:'t3'}),/疑似模型降级.*锁定/);
   assert.match(await a.stop([C],{turn_id:'t4',selected_model:C}),/与所选模型一致/);
-  assert.match(await a.stop([A],{session_id:'other'}),/无法核验所选模型/);
-  assert.match(await b.stop([A]),/无法核验所选模型/);
-  assert.match(await a.stop([A],{}, {...account,accountId:'elsewhere'}),/无法核验所选模型/);
+  assert.match(await a.stop([A],{session_id:'other'}),/与轮初模型一致/);
+  assert.match(await b.stop([A]),/与轮初模型一致/);
+  assert.match(await a.stop([A],{}, {...account,accountId:'elsewhere'}),/与轮初模型一致/);
   assert.deepEqual(modelHistory(a.dir,{...account,userId:'bob'}),[]);
   assert.deepEqual(modelHistory(a.dir,{...account,accountId:'elsewhere'}),[]);
 });
@@ -192,6 +291,7 @@ test('本机不保留对话、身份原文或响应 ID，七天后删除旧模�
   const bytes=fs.readFileSync(path.join(dir,'meter.sqlite'));
   for(const needle of ['SECRET_PROMPT','thread-one','sensitive-response-id','alice']) assert.ok(!bytes.includes(needle));
   assert.equal(history().length,1);
+  fs.writeFileSync(path.join(dir,'storage.json'),'{"retentionDays":7}');
   withDb(dir,db=>{
     for(const table of ['model_attempts','model_history']) db.prepare('UPDATE '+table+' SET ts=?').run(Date.now()-retention-1);
   });

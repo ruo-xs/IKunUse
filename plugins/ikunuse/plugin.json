@@ -1,14 +1,14 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ikunuse",
-  "version": "1.3.0",
-  "description": "本地核对模型切换与疑似降级，每轮显示模型上下文、设备和订阅用量，支持可选的多设备用量同步。",
+  "version": "1.5.2",
+  "description": "逐轮显示模型和订阅用量，在本机补采历史并统计模型特征，支持可选的多设备用量同步。",
   "extensions": {
     "com.openai": {
       "hooks": "./hooks/hooks.json",
       "interface": {
         "displayName": "IKunUse 用量统计",
-        "shortDescription": "本地核对模型，查看上下文和每轮订阅用量"
+        "shortDescription": "查看模型名称、上下文和每轮订阅用量"
       }
     }
   }

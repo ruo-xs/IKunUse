@@ -1,5 +1,5 @@
 'use strict';
-const { mkdirSync, openSync, fstatSync, readSync, closeSync } = require('node:fs');
+const { mkdirSync, openSync, fstatSync, readSync, closeSync, readFileSync, appendFileSync } = require('node:fs');
 const { join, isAbsolute } = require('node:path');
 const { homedir } = require('node:os');
 const { createHash, randomUUID } = require('node:crypto');
@@ -21,11 +21,41 @@ const defaultDir = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'
 const retention = 7 * 86400000;
 const turnKey = event => key([event.session_id, event.thread_id || event.session_id, event.turn_id, event.agent_id || null]);
 
-function withDb(dir, action) {
+function issue(dir, stage, error) {
+  if (!dir || !isAbsolute(dir)) return;
+  try {
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    const code = /^[A-Z_0-9]{1,40}$/.test(error?.code) ? error.code : 'ERROR';
+    const reason = Number.isInteger(error?.errcode) ? code + '/' + error.errcode : code;
+    appendFileSync(join(dir,'errors.log'),new Date().toISOString()+' '+stage+' '+reason+'\n',{mode:0o600});
+  } catch { /* A read-only directory may also prevent diagnostics. */ }
+}
+
+function retentionDays(dir) {
+  let days = 90;
+  try {
+    const settings = JSON.parse(readFileSync(join(dir,'storage.json'),'utf8').replace(/^\uFEFF/,''));
+    if (count(settings?.retentionDays) === null) throw new Error();
+    days = settings.retentionDays;
+  } catch (e) {
+    if (e.code !== 'ENOENT') {
+      issue(dir,'storage-settings',e);
+      return 0; // Invalid settings must not shorten retention.
+    }
+  }
+  return days;
+}
+
+function cutoff(dir) {
+  const days=retentionDays(dir);
+  return days ? Math.max(0,Date.now()-days*86400000) : 0;
+}
+
+function withDb(dir, action, file = 'meter.sqlite') {
   if (!dir || !isAbsolute(dir)) return {};
   const { DatabaseSync } = require('node:sqlite');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(dir, 'meter.sqlite'));
+  const db = new DatabaseSync(join(dir, file));
   try {
     db.exec('PRAGMA busy_timeout = 500');
     return action(db);
@@ -49,7 +79,7 @@ function attempts(event, dir) {
         .run(turn, request, tokens, Date.now());
       return {};
     }
-    db.prepare('DELETE FROM attempts WHERE ts < ?').run(Date.now() - retention);
+    db.prepare('DELETE FROM attempts WHERE ts < ?').run(cutoff(dir));
     const row = db.prepare('SELECT sum(tokens) AS tokens, count(*) - count(tokens) AS missing FROM attempts WHERE turn=?').get(turn);
     return { tokens: count(row.tokens), partial: row.missing > 0 };
   });
@@ -59,9 +89,9 @@ function ownerKey(account) {
   return account?.userId && account.accountId ? key([account.userId, account.accountId]) : null;
 }
 
-function ensureHistory(db) {
+function ensureHistory(db, since = Date.now() - retention) {
   db.exec('CREATE TABLE IF NOT EXISTS history (owner TEXT, session TEXT, turn TEXT, ts INTEGER, tokens INTEGER, lifetime INTEGER, observed INTEGER, PRIMARY KEY(owner,session,turn))');
-  db.prepare('DELETE FROM history WHERE ts < ?').run(Date.now() - retention);
+  db.prepare('DELETE FROM history WHERE ts < ?').run(since);
 }
 
 // Both the local and shared ledger count one row per owner/session/turn,
@@ -79,12 +109,12 @@ function mergeTurn(db) {
              AND history.lifetime IS NULL AND excluded.lifetime IS NOT NULL)`);
 }
 
-function history(dir, account, entry) {
+function history(dir, account, entry, limit = 20) {
   const owner = ownerKey(account);
   if (!owner) return [];
   return withDb(dir, db => {
-    ensureHistory(db);
-    if (!entry) return db.prepare('SELECT session, turn, ts, tokens, lifetime, observed FROM history WHERE owner=? ORDER BY ts DESC LIMIT 20').all(owner);
+    ensureHistory(db,cutoff(dir));
+    if (!entry) return db.prepare('SELECT session, turn, ts, tokens, lifetime, observed FROM history WHERE owner=? ORDER BY ts DESC LIMIT ?').all(owner,limit);
     const { event, meter } = entry;
     // Lower rank is better: host aggregate, local estimate, partial estimate.
     const rank = meter.partial ? 2 : Number(!!meter.observed);
@@ -112,7 +142,11 @@ function readLines(path, trace) {
     const limit = 8 * 1024 * 1024;
     if (size <= limit) return chunk(0, size).split('\n');
     if (trace) trace.partial = true;
-    const header = chunk(0, 1024 * 1024).split('\n', 1)[0];
+    const first = 1024 * 1024;
+    let head = chunk(0, first);
+    if (!head.includes('\n')) head = chunk(0, limit);
+    const end = head.indexOf('\n');
+    const header = end < 0 ? null : head.slice(0, end);
     return [header, ...chunk(size - limit, limit).split('\n').slice(1)];
   } finally { closeSync(fd); }
 }
@@ -123,16 +157,21 @@ async function transcript(event, trace) {
   const path = event.transcript_path;
   if (typeof path !== 'string' || !isAbsolute(path)) return {};
   const result = {};
-  let active;
+  let active, primary = false, foreign = false;
   const thread = event.thread_id || event.session_id;
   for (const line of readLines(path,trace)) {
+    if (line === null) { result.headerTooLarge = true; continue; }
     if (!/token_usage_record|session_meta|task_started|token_count|turn_context|compacted/.test(line)) continue;
     let entry;
     try { entry = JSON.parse(line.trimStart()); } catch { continue; }
     const p = entry?.payload;
     if (!p) continue;
     if (entry.type === 'session_meta') {
-      if ((p.id || p.session_id || p.sessionId) !== thread) return { mismatch: true };
+      if (result.headerTooLarge) continue;
+      foreign = (p.id || p.session_id || p.sessionId) !== thread;
+      if (foreign && !primary) return { mismatch: true };
+      if (foreign) { active = null; continue; }
+      primary = true;
       mergeIdentity(result, [p.creator_user_id,p.creatorUserId], [p.creator_account_id,p.creatorAccountId]);
       for (const provider of [p.model_provider,p.modelProvider]) {
         if (!provider) continue;
@@ -153,6 +192,8 @@ async function transcript(event, trace) {
       active = null;
       continue;
     }
+    if (foreign && (p.thread_id ?? p.threadId) !== thread) continue;
+    foreign = false;
     if (turnId != null || request || started || entry.type === 'turn_context') active = turnId;
     if (active !== event.turn_id) continue;
 
@@ -162,10 +203,12 @@ async function transcript(event, trace) {
       if (started || entry.type === 'turn_context') {
         if (started) trace.partial = false;
         trace.baseline ??= p.model;
+        if (entry.type === 'turn_context' && p.model) trace.context = p.model;
         trace.selections.push(p.selected_model);
         trace.effort ??= p.effort;
       }
-      if (request) trace.requests.push({ model:p.model, id:p.response_id ?? p.responseId });
+      if (request) trace.requests.push({ model:p.model, id:p.response_id ?? p.responseId,
+        usage:p.usage, ts:Date.parse(entry.timestamp), effort:p.effort ?? trace.effort, window:size || result.contextWindow });
       if (size) trace.initialWindow ??= size;
     }
     if (started || (p.model && result.model && p.model !== result.model)) {
@@ -211,4 +254,4 @@ function selectMeter(record, local) {
 }
 
 module.exports = { count, total, attempts, transcript, selectMeter, defaultDir, history,
-  key, turnKey, ownerKey, withDb, ensureHistory, mergeTurn, retention };
+  key, turnKey, ownerKey, withDb, ensureHistory, mergeTurn, retention, retentionDays, cutoff, issue };

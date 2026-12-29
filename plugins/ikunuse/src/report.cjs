@@ -11,7 +11,8 @@ function percent(tokens, total, digits = 6) {
 }
 
 function contextText(meter) {
-  const model = typeof meter.model === 'string' && /^[\w.:/-]{1,100}$/.test(meter.model) ? meter.model + ' ' : '';
+  const model = typeof meter.model === 'string' && /^[\w.:/-]{1,100}$/.test(meter.model) ?
+    (meter.modelLabel ? meter.modelLabel + ' ' : '') + meter.model + ' ' : '';
   const size = count(meter.contextWindow);
   const used = count(meter.contextUsed);
   if (!size) return model + '上下文上限未知';
@@ -67,7 +68,8 @@ function report(meter, account, interrupted = false) {
     return parts.join(' · ') + ' · 登录账户与会话不符（工作区 ID 不同），未关联订阅';
   const fallback = windows(meter.limits);
   if (!verified(meter, account)) {
-    const reasons = [missingIdentity('会话',meter), missingIdentity('CLI ',account), account.error];
+    const reasons = [meter.headerTooLarge ? '会话日志首行超限' : missingIdentity('会话',meter),
+      missingIdentity('CLI ',account), account.error];
     parts.push(reasons.filter(Boolean).join('、') + '，未计算账户占比');
     if (fallback) parts.push('会话快照 ' + fallback);
     return parts.join(' · ');

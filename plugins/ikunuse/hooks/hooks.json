@@ -1,5 +1,39 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PreModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
     "PostModelRequest": [
       {
         "hooks": [
@@ -29,7 +63,7 @@
           {
             "type": "command",
             "command": "node --no-warnings -e \"require(require('node:path').join(process.env.PLUGIN_ROOT,'src','hook.cjs'))\"",
-            "timeout": 3
+            "timeout": 10
           }
         ]
       }

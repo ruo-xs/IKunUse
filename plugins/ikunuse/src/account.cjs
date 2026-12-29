@@ -22,7 +22,8 @@ function executable() {
   throw new Error('Codex CLI unavailable');
 }
 
-function readAccount(timeout = 9500, launch = executable) {
+function readAccount(timeout = 9500, launch = executable, retry = true) {
+  const deadline = Date.now() + timeout;
   return new Promise(resolve => {
     let child;
     try {
@@ -33,19 +34,22 @@ function readAccount(timeout = 9500, launch = executable) {
     } catch { return resolve({ error: '未找到 Codex CLI' }); }
     const replies = new Map();
     const lines = createInterface({ input: child.stdout });
-    const timer = setTimeout(() => finish('账户查询超时'), timeout);
-    let fallbackTimer;
+    const timer = setTimeout(() => finish(!replies.has(1) ? '账户查询超时' :
+      fallback && !replies.has(4) ? '备用身份查询超时' : '用量查询超时'), timeout);
+    let fallback = false, fallbackError;
     let closed = false;
-    function finish(error) {
+    function finish(error, transient = false) {
       if (closed) return;
       closed = true;
       clearTimeout(timer);
-      clearTimeout(fallbackTimer);
       lines.close();
       child.stdin.destroy();
       child.stdout.destroy();
       child.kill();
-      resolve(snapshot(replies.get(1), replies.get(2), replies.get(3), error, replies.get(4)));
+      // A retry must not reuse quota or identity from a previous login.
+      const remaining = deadline - Date.now();
+      if (transient && retry && remaining > 0) return resolve(readAccount(remaining, launch, false));
+      resolve(snapshot(replies.get(1), replies.get(2), replies.get(3), fallbackError || error, replies.get(4)));
     }
     child.on('error', () => finish('Codex CLI 启动失败'));
     child.stdin.on('error', () => finish('账户连接中断'));
@@ -56,28 +60,29 @@ function readAccount(timeout = 9500, launch = executable) {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       if (closed || ![0,1,2,3,4].includes(msg?.id) || msg.method || replies.has(msg.id)) return;
-      if (msg.id === 4 && !fallbackTimer) return;
-      replies.set(msg.id, msg.result);
+      if ((msg.id !== 0 && !replies.has(0)) || (msg.id === 4 && !fallback)) return;
+      replies.set(msg.id, msg.error ? undefined : msg.result);
       if (msg.id === 0) {
-        if (!msg.result) return finish('Codex 协议初始化失败');
+        if (!replies.get(0)) return finish('Codex 协议初始化失败');
         send({ method: 'initialized' });
         send({ id: 1, method: 'account/read', params: { refreshToken: false } });
         send({ id: 2, method: 'account/rateLimits/read', params: { excludeResetCreditDetails: true } });
         send({ id: 3, method: 'account/usage/read', params: {} });
-      }
-      if (![1, 2, 3].every(id => replies.has(id))) return;
-      if (!fallbackTimer) {
-        const current = snapshot(replies.get(1),replies.get(2),replies.get(3));
-        if (!current.error && (!current.userId || !current.accountId)) {
-          fallbackTimer = setTimeout(() => finish('备用身份查询超时'), 1000);
+      } else if (msg.id === 1) {
+        if (!replies.get(1)) return finish('登录身份查询失败', msg.error?.code === -32603);
+        const current = snapshot(replies.get(1));
+        if (current.error) return finish();
+        if (!current.userId || !current.accountId) {
+          fallback = true;
           send({ id: 4, method: 'accountSession/list', params: { refreshWorkspaceMetadata: false } });
-          return;
         }
+      } else if (msg.id === 4 && !replies.get(4)) {
+        fallbackError = msg.error?.code === -32601 ? '备用身份接口不可用' : '备用身份查询失败';
       }
-      finish();
+      if (replies.has(1) && replies.has(2) && replies.has(3) && (!fallback || replies.has(4))) finish();
     });
     send({ id: 0, method: 'initialize', params: {
-      clientInfo: { name: 'ikunuse', version: '1.2.0' }, capabilities: { experimentalApi: true }
+      clientInfo: { name: 'ikunuse', version: require('../plugin.json').version }, capabilities: { experimentalApi: true }
     } });
   });
 }
@@ -88,23 +93,25 @@ function activeLogin(list) {
   if (disagree(list.activeSessionId,list.active_session_id) ||
       list.sessions.some(s=>disagree(s?.isActive,s?.is_active))) return null;
   const active = list.sessions.filter(s => (s?.isActive ?? s?.is_active) === true);
-  if (active.length !== 1) return null;
+  if (!active.length) return {error:'未找到活动登录'};
+  if (active.length > 1) return {error:'存在多个活动登录'};
   const session = active[0];
   const selected = list.activeSessionId ?? list.active_session_id;
   const id = session.sessionId ?? session.session_id;
   if (typeof id !== 'string' || !id.trim() || disagree(session.sessionId,session.session_id) ||
       (selected != null && selected !== id)) return null;
   const workspace = session.selectedWorkspaceAccountId ?? session.selected_workspace_account_id;
-  if (!workspace || !(session.userId ?? session.user_id)) return null;
+  if (!workspace || !(session.userId ?? session.user_id)) return {error:'活动登录身份字段不全'};
   if (session.workspaces != null && !Array.isArray(session.workspaces)) return null;
   if (session.workspaces?.length) {
     const matches = session.workspaces.filter(w => w?.accountId === workspace || w?.account_id === workspace);
-    if (matches.length !== 1) return null;
+    if (matches.length !== 1) return {error:'无法确定当前工作区'};
     const w = matches[0];
     if (disagree(w.accountId,w.account_id) || w.isDeactivated || w.is_deactivated ||
-        w.canAccessWithSession === false || w.can_access_with_session === false) return null;
+        w.canAccessWithSession === false || w.can_access_with_session === false)
+      return {error:'工作区不可访问或信息冲突'};
   }
-  return session;
+  return {session};
 }
 
 function snapshot(identity, limits, usage, error, list) {
@@ -116,10 +123,13 @@ function snapshot(identity, limits, usage, error, list) {
     [workspaceRouting?.chatgptAccountId,workspaceRouting?.chatgpt_account_id,
       workspace_routing?.chatgptAccountId,workspace_routing?.chatgpt_account_id,
       account.accountId,account.account_id,limits?.accountId,limits?.account_id]);
-  const active = activeLogin(list);
+  const login = activeLogin(list);
+  const active = login?.session;
   if (active) mergeIdentity(ids,[active.userId,active.user_id],
     [active.selectedWorkspaceAccountId,active.selected_workspace_account_id]);
   if (ids.identityConflict) return { error:'CLI 身份来源冲突', mismatch:true };
+  if (list && !active && (!ids.userId || !ids.accountId))
+    error = login?.error || '活动登录信息无效或冲突';
   const bucket = limits?.rateLimits ?? limits?.rate_limits;
   return {
     ...ids, plan: bucket?.planType ?? bucket?.plan_type ?? account.planType ?? account.plan_type,

@@ -1,7 +1,7 @@
 {
   "name": "ikunuse",
   "private": true,
-  "version": "1.3.0",
+  "version": "1.5.2",
   "engines": {
     "node": ">=22.13"
   },
@@ -9,6 +9,8 @@
     "test": "node --test test/*.test.cjs",
     "usage": "node plugins/ikunuse/src/status.cjs",
     "history": "node --no-warnings plugins/ikunuse/src/status.cjs --history",
+    "features": "node --no-warnings plugins/ikunuse/src/status.cjs --features",
+    "recover": "node --no-warnings plugins/ikunuse/src/recover.cjs",
     "device": "node --no-warnings scripts/devices.cjs device",
     "hub:init": "node --no-warnings scripts/devices.cjs init",
     "hub": "node --no-warnings scripts/devices.cjs hub",

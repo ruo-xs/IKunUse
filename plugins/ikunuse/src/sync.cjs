@@ -4,7 +4,7 @@ const https = require('node:https');
 const { join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isIPv4 } = require('node:net');
-const { withDb, ensureHistory, ownerKey, key, retention } = require('./meter.cjs');
+const { withDb, ensureHistory, ownerKey, key, retention, cutoff } = require('./meter.cjs');
 
 const batchSize = 100;
 const labelPattern = /^[\p{L}\p{N} _-]{1,32}$/u;
@@ -46,7 +46,7 @@ function pairing(dir, account) {
 function pending(dir, cfg, sent) {
   const target = key([cfg.owner, cfg.ca, cfg.host, cfg.port]);
   return withDb(dir, db => {
-    ensureHistory(db);
+    ensureHistory(db,cutoff(dir));
     db.exec('CREATE TABLE IF NOT EXISTS receipts (target TEXT, session TEXT, turn TEXT, ts INTEGER, tokens INTEGER, lifetime INTEGER, observed INTEGER, PRIMARY KEY(target,session,turn))');
     db.prepare('DELETE FROM receipts WHERE ts < ?').run(Date.now() - retention);
     if (sent) {
@@ -60,7 +60,7 @@ function pending(dir, cfg, sent) {
     return db.prepare('SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed FROM history h ' +
       'LEFT JOIN receipts r ON r.target=? AND r.session=h.session AND r.turn=h.turn AND r.ts=h.ts ' +
       'AND r.tokens=h.tokens AND r.observed=h.observed AND r.lifetime IS h.lifetime ' +
-      'WHERE h.owner=? AND r.turn IS NULL ORDER BY h.ts LIMIT ?').all(target,cfg.owner,batchSize);
+      'WHERE h.owner=? AND h.ts>=? AND r.turn IS NULL ORDER BY h.ts LIMIT ?').all(target,cfg.owner,Date.now()-retention,batchSize);
   });
 }
 

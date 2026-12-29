@@ -1,5 +1,6 @@
 'use strict';
-const { transcript, attempts, selectMeter, defaultDir, history, ownerKey } = require('./meter.cjs');
+const { transcript, attempts, selectMeter, defaultDir, history, ownerKey, issue } = require('./meter.cjs');
+const { capture, settle } = require('./features.cjs');
 const { observe, guard } = require('./guard.cjs');
 const { readAccount } = require('./account.cjs');
 const { report, verified } = require('./report.cjs');
@@ -22,40 +23,72 @@ async function footer(dir, account, meter, interrupted, saved) {
   } catch { return local + ' · 同步失败，已保留本机记录'; }
 }
 
+function write(dir,stage,action) {
+  try { return action(); } catch (e) {
+    issue(dir,stage,e);
+    if (![5,6].includes(e.errcode) && !['EBUSY','EAGAIN'].includes(e.code)) return;
+    try { return action(); } catch (retry) { issue(dir,stage+'-retry',retry); }
+  }
+}
+
 async function handle(event, dir = defaultDir(), read = readAccount) {
-  if (![event?.session_id, event?.turn_id].every(id => typeof id === 'string' && id.trim())) return {};
-  const name = event.hook_event_name;
-  if (!['PostModelRequest','Stop','Interrupt'].includes(name)) return {};
-  let local = {};
-  try { local = attempts(event, dir); } catch { /* transcript is independent of storage */ }
-  if (name === 'PostModelRequest') {
-    try { observe(event, dir); } catch { /* The host log is independent. */ }
+  if (event?.hook_event_name==='SessionStart') {
+    if (event.agent_id || event.source==='compact') return {};
+    const child=require('node:child_process').spawn(process.execPath,
+      ['--no-warnings',require.resolve('./recover.cjs'),'--startup'],
+      {windowsHide:true,detached:true,stdio:'ignore',env:{...process.env,CODEX_HOME:require('node:path').dirname(dir)}});
+    child.on('error',e=>issue(dir,'startup',e));
+    child.unref();
     return {};
   }
+  if (![event?.session_id, event?.turn_id].every(id => typeof id === 'string' && id.trim())) return {};
+  const name = event.hook_event_name;
+  if (['UserPromptSubmit','PreModelRequest','PostModelRequest'].includes(name)) {
+    if (name !== 'UserPromptSubmit') write(dir,'capture',()=>capture(dir,event));
+    if (name === 'PostModelRequest') write(dir,'attempt',()=>attempts(event,dir));
+    write(dir,'observe',()=>observe(event,dir));
+    return {};
+  }
+  if (!['Stop','Interrupt'].includes(name)) return {};
+  const local = write(dir,'attempts',()=>attempts(event,dir)) || {};
   const interrupted = name === 'Interrupt';
-  const trace = { requests:[], selections:[event.selected_model] };
+  const trace = { requests:[], selections:[event.selected_model], end:event.model };
   const [record, account] = await Promise.all([
-    transcript(event,trace).catch(() => ({})),
-    read(interrupted ? 1400 : 9500).catch(() => ({ error: '账户查询失败' }))
+    transcript(event,trace).catch(e => {issue(dir,'transcript',e);return {};}),
+    read(interrupted ? 6500 : 9500).catch(() => ({ error: '账户查询失败' }))
   ]);
   const meter = selectMeter(record, local);
+  const owner = verified(meter,account) ? ownerKey(account) : null;
   if (!meter.mismatch) {
-    trace.window = meter.contextWindow;
-    try {
-      const summary = guard(event, dir, trace, verified(meter,account) ? ownerKey(account) : null);
-      meter.guard = typeof summary === 'string' ? summary : '模型核验不可用';
-    } catch { meter.guard = '模型核验不可用'; }
-  }
-  if (meter.tokens != null && verified(meter, account)) {
-    let saved;
-    try { saved = history(dir, account, { event, meter }); } catch { /* The footer still works. */ }
-    if (saved?.tokens != null) {
-      if (saved.tokens !== meter.tokens) meter.thread = null;
-      meter.tokens = saved.tokens;
-      meter.observed = saved.observed > 0;
-      meter.partial = saved.observed === 2;
-      return { systemMessage: await footer(dir, { ...account, lifetime: saved.lifetime ?? account.lifetime }, meter, interrupted, true) };
+    if (!meter.model && event.model) {
+      meter.model = event.model;
+      meter.modelLabel = '轮末模型';
     }
+    trace.window = meter.contextWindow;
+    trace.contextModel = meter.model;
+    const check = write(dir,'guard',()=>guard(event,dir,trace,owner));
+    meter.guard = check?.summary || '模型核验不可用';
+    if (check) {
+      if (check.resetContext) {
+        meter.contextUsed = null;
+        meter.contextWindow = null;
+      }
+      if ('current' in check) {
+        meter.model = check.modelInSummary ? null : check.current;
+        meter.modelLabel = check.label;
+      }
+    }
+  }
+  const saved = meter.tokens != null && owner ? write(dir,'history',()=>history(dir,account,{event,meter})) : null;
+  const stored = write(dir,'features',()=>{settle(dir,event,trace,owner,meter,saved?.tokens!=null);return true;});
+  if (!stored) meter.guard = (meter.guard || '')+' · 特征写入失败，可运行 npm run recover';
+  else if (!owner && !meter.mismatch) meter.guard += ' · 本机待核验';
+  if (saved?.tokens != null) {
+    if (saved.tokens !== meter.tokens) meter.thread = null;
+    meter.tokens = saved.tokens;
+    meter.observed = saved.observed > 0;
+    meter.partial = saved.observed === 2;
+    return { systemMessage: await footer(dir, { ...account, lifetime: saved.lifetime ?? account.lifetime }, meter, interrupted, true) };
   }
   return { systemMessage: await footer(dir, account, meter, interrupted, false) };
 }
@@ -68,5 +101,5 @@ async function run() {
 }
 
 // A metering failure must never block a response or cause a continuation.
-if (require.main === module || !require.main) run().catch(() => {});
+if (require.main === module || !require.main) run().catch(e => issue(defaultDir(),'hook',e));
 module.exports = { handle };

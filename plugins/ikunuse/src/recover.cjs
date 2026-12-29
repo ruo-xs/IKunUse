@@ -2,12 +2,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
-const { key, count, total, cutoff, retentionDays, defaultDir, ownerKey, withDb, ensureHistory, mergeTurn, issue } = require('./meter.cjs');
+const { key, count, total, cutoff, retentionDays, defaultDir, ownerKey, withDb, ensureLocalHistory, mergeTurn, issue } = require('./meter.cjs');
 const { features, prune, sampleWriter, assign } = require('./features.cjs');
 const { verified } = require('./report.cjs');
 const { mergeIdentity } = require('./identity.cjs');
 const { restoreModels, name } = require('./guard.cjs');
-const { readAccount } = require('./account.cjs');
+const { readAccount, executable } = require('./account.cjs');
+const { restoreTasks, quota } = require('./tasks.cjs');
 
 function* files(dir) {
   if (!fs.existsSync(dir) || fs.lstatSync(dir).isSymbolicLink()) return;
@@ -58,7 +59,11 @@ async function parse(file,account,since) {
       foreign=false;
       if (kind==='token_count') {
         const size=count(p.info?.model_context_window ?? p.info?.modelContextWindow);
-        if (size && active && (id==null || id===active.event.turn_id)) active.window=size;
+        if (active && (id==null || id===active.event.turn_id)) {
+          if (size) active.window=size;
+          active.used=total(p.info?.last_token_usage ?? p.info?.lastTokenUsage) ?? active.used;
+          active.week=quota(p.rate_limits ?? p.rateLimits) || active.week;
+        }
         continue;
       }
       if (typeof id!=='string' || !id.trim()) continue;
@@ -67,8 +72,10 @@ async function parse(file,account,since) {
       if (!Number.isSafeInteger(ts) || ts<since || ts>Date.now()+300000) continue;
       if (!turns.has(id)) turns.set(id,{event:{session_id:thread,turn_id:id},requests:new Map(),selections:[],child});
       active=turns.get(id);
-      if (kind==='task_complete' || kind==='turn_aborted') { active.done=ts; continue; }
+      if (kind==='task_complete' || kind==='turn_aborted') { active.done=ts; active.aborted=kind==='turn_aborted'; continue; }
       if (kind==='task_started' || kind==='turn_context') {
+        if (kind==='task_started' && active.done) { active.done=null;active.aborted=false;active.week=null; }
+        active.started ??= ts;
         active.effort=name(p.effort) || active.effort;
         active.baseline ??= name(p.model);
         active.window=count(p.model_context_window ?? p.modelContextWindow) || active.window;
@@ -85,10 +92,12 @@ async function parse(file,account,since) {
       const requestId=stable ? response : key(['log',ts,id,total(usage),p.model]);
       const tokens=total(p.turn_token_usage ?? p.turnTokenUsage);
       const replay=active.requests.has(requestId);
+      if (!replay && active.aborted && ts>=active.done) { active.done=null;active.aborted=false;active.week=null; }
       if (!replay) active.lastId=requestId;
       if (tokens!==null) active.maxTokens=Math.max(active.maxTokens || 0,tokens);
       if (requestId===active.lastId && (!replay || tokens!==null)) active.tokens=tokens===null ? null : active.maxTokens;
       if (replay && active.requests.get(requestId).usage) continue;
+      active.used=total(usage);
       active.requests.set(requestId,{id:requestId,anonymous:!stable,ts,model:name(p.model),effort:active.effort,window:active.window,
         usage:usage && {input_tokens:usage.input_tokens ?? usage.inputTokens,output_tokens:usage.output_tokens ?? usage.outputTokens,
           reasoning_output_tokens:usage.reasoning_output_tokens ?? usage.reasoningOutputTokens,
@@ -98,15 +107,16 @@ async function parse(file,account,since) {
     }
   } finally { lines.close(); }
   if (!thread || !verified(identity,account)) return;
-  return [...turns.values()].filter(t=>t.requests.size);
+  return [...turns.values()].filter(t=>t.requests.size || (t.started && t.done));
 }
 
 function storeFile(dir,account,turns,stamp,since) {
   const owner=ownerKey(account);
   const added={history:0,models:0,incomplete:0};
   withDb(dir,db=>{
-    ensureHistory(db,since);
+    ensureLocalHistory(db,since);
     const save=mergeTurn(db);
+    const saveTask=restoreTasks(db,since);
     let model;
     try { model=restoreModels(db,dir,owner,since); }
     catch (e) { issue(dir,'recover-models',e); added.errors=1; }
@@ -114,12 +124,18 @@ function storeFile(dir,account,turns,stamp,since) {
     for (const t of turns) {
       t.requests=[...t.requests.values()];
       if (t.child) continue;
+      if (!t.requests.length) { saveTask(owner,t,t.done,null); continue; }
       const complete=t.done>=t.ts;
-      if (!complete && t.ts>Date.now()-1800000) { added.incomplete++; continue; }
       const ts=complete ? t.done : t.ts;
       const counts=t.requests.map(r=>total(r.usage));
       const tokens=t.tokens ?? (counts.some(n=>n!==null) ? count(counts.reduce((s,n)=>s+(n||0),0)) : null);
       const rank=!complete || (t.tokens==null && counts.includes(null)) ? 2 : t.tokens==null ? 1 : 0;
+      if (!complete && t.ts>Date.now()-1800000) {
+        saveTask(owner,t,ts,tokens,'active');
+        added.incomplete++;
+        continue;
+      }
+      saveTask(owner,t,ts,tokens);
       // Never substitute today's account lifetime for an old snapshot.
       if (tokens!==null) {
         added.history+=save.run(owner,key([t.event.session_id]),key([t.event.turn_id]),ts,tokens,null,rank).changes;
@@ -161,7 +177,7 @@ async function recover(dir,account,{force=false}={}) {
       try {
         const stat=fs.statSync(file);
         if (stat.mtimeMs<since) continue;
-        const id=key([installation,ownerKey(account),file]);
+        const id=key(['tasks-v3',installation,ownerKey(account),file]);
         const prior=index.get(id);
         if (!force && prior && prior.modified===stat.mtimeMs && prior.size===stat.size) { result.unchanged++; continue; }
         const turns=await parse(file,account,since);
@@ -178,6 +194,29 @@ async function recover(dir,account,{force=false}={}) {
   return result;
 }
 
+// Run once from the existing background SessionStart job, never from the chat's working directory.
+function setupFollow(dir, exec=require('node:child_process').execFileSync, cli=executable) {
+  try {
+    const local=process.env.LOCALAPPDATA;
+    if (!path.isAbsolute(local || '') || fs.existsSync(path.join(local,'IKunUse','follow-choice'))) return;
+    const options={cwd:__dirname,windowsHide:true,timeout:10000,stdio:['ignore','pipe','ignore']};
+    const [file,...args]=cli();
+    const list=exec(file,[...args,'plugin','marketplace','list','--json'],options);
+    const root=JSON.parse(list).marketplaces.find(m=>m.name==='ikun-local')?.root;
+    if (!path.isAbsolute(root || '')) throw {code:'NO_MARKETPLACE'};
+    // The cache directory changes on upgrade. Only link to the matching local distribution.
+    const src=path.join(root,'plugins','ikunuse','src');
+    for (const name of fs.readdirSync(__dirname).filter(name=>/\.(cjs|py)$/.test(name))) {
+      if (!fs.readFileSync(path.join(src,name)).equals(fs.readFileSync(path.join(__dirname,name))))
+        throw {code:'SOURCE_MISMATCH'};
+    }
+    const python=(process.env.PATH || '').split(path.delimiter).filter(path.isAbsolute)
+      .map(p=>path.join(p,'python.exe')).find(p=>fs.existsSync(p) && fs.existsSync(path.join(path.dirname(p),'pythonw.exe')));
+    if (!python) throw {code:'NO_PYTHON'};
+    exec(python,['-B',path.join(src,'windows_follow.py'),'--default'],{...options,cwd:src,stdio:'ignore'});
+  } catch (e) { issue(dir,'desktop-setup',e.status===1 ? {code:'CHECK_PYTHON_OR_SHORTCUT'} : e); }
+}
+
 async function run() {
   const dir=defaultDir();
   const background=process.argv.includes('--startup');
@@ -187,6 +226,7 @@ async function run() {
   try { fs.writeFileSync(lock,'',{flag:'wx'}); }
   catch(e) { if(e.code==='EEXIST') { if (!background) console.log('本机正在补采'); return; } throw e; }
   try {
+    if (background && process.platform==='win32') setupFollow(dir);
     const result=await recover(dir,await readAccount(),{force:!background});
     if (!background) console.log(JSON.stringify(result));
     if (result.errors) process.exitCode=1;
@@ -197,4 +237,4 @@ if (require.main===module) run().catch(e=>{
   console.error('补采未完成，请检查登录状态及本机 errors.log。');
   process.exitCode=1;
 });
-module.exports={recover};
+module.exports={recover,setupFollow};

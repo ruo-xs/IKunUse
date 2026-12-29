@@ -8,6 +8,7 @@ const file = 'dist/IKunUse.zip';
 const code = dir => readdirSync(dir,{withFileTypes:true})
   .filter(entry => entry.isFile() && entry.name.endsWith('.cjs')).map(entry => dir + '/' + entry.name);
 const paths = ['.agents/plugins/marketplace.json','plugins/ikunuse/plugin.json','plugins/ikunuse/hooks/hooks.json',
+  'plugins/ikunuse/src/desktop.py','plugins/ikunuse/src/windows_follow.py','IKunUse.cmd','test/desktop_smoke.py',
   'plugins/ikunuse/models.json',...code('plugins/ikunuse/src'),'README.md','AUDIT.md','package.json',...code('scripts'),...code('test')];
 rmSync(file, {force:true});
 if (process.platform === 'win32') execFileSync('tar.exe', ['-a','-cf',file,...paths]);

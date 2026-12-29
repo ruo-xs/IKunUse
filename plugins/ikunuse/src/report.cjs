@@ -1,13 +1,15 @@
 'use strict';
-const { count } = require('./meter.cjs');
+const { count, percent } = require('./meter.cjs');
 const { missingIdentity } = require('./identity.cjs');
 const fmt = n => n.toLocaleString('en-US');
-function percent(tokens, total, digits = 6) {
-  if (count(tokens) == null || !count(total) || tokens > total) return null;
-  if (tokens === 0) return '0%';
-  const value = tokens / total * 100;
-  if (value < 10 ** -digits) return '<' + (10 ** -digits) + '%';
-  return Number(value.toFixed(digits)) + '%';
+function historyShare(row) {
+  const shares=row.shares || [];
+  const current=shares.find(s=>s.shareTokens===row.tokens);
+  const ratio=current?.share || percent(row.tokens,row.lifetime);
+  const parts=ratio ? ['占账户累计 ' + ratio] : [];
+  for (const s of shares) if (s!==current)
+    parts.push('原轮末占账户累计 ' + s.share + '（按 ' + fmt(s.shareTokens) + ' token）');
+  return parts.join(' · ') || '占账户累计 未记录';
 }
 
 function contextText(meter) {
@@ -74,7 +76,7 @@ function report(meter, account, interrupted = false) {
     if (fallback) parts.push('会话快照 ' + fallback);
     return parts.join(' · ');
   }
-  const ratio = percent(tokens, account.lifetime);
+  const ratio = meter.share === undefined ? percent(tokens, account.lifetime) : meter.share;
   if (ratio) {
     parts.push('占账户累计 ' + ratio + '（快照 ' + fmt(account.lifetime) + '，可能延迟）');
   } else if (tokens !== null) parts.push(count(account.lifetime) == null ? '账户累计不可用' : '账户累计占比待同步');
@@ -83,4 +85,4 @@ function report(meter, account, interrupted = false) {
   if (account.error) parts.push(account.error);
   return parts.join(' · ');
 }
-module.exports = { report, accountText, percent, windows, verified };
+module.exports = { report, accountText, percent, historyShare, windows, verified };

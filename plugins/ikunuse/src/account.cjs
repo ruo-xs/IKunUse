@@ -137,4 +137,4 @@ function snapshot(identity, limits, usage, error, list) {
   };
 }
 
-module.exports = { readAccount, snapshot };
+module.exports = { readAccount, snapshot, executable };

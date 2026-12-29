@@ -1,14 +1,14 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ikunuse",
-  "version": "1.5.3",
-  "description": "逐轮显示模型和订阅用量，在本机补采历史并统计模型特征，支持可选的多设备用量同步。",
+  "version": "1.6.2",
+  "description": "按会话统计每轮订阅用量，支持多设备同步。Windows 首次运行已信任的会话启动钩子时默认设置悬浮窗跟随 ChatGPT，可随时关闭。",
   "extensions": {
     "com.openai": {
       "hooks": "./hooks/hooks.json",
       "interface": {
         "displayName": "IKunUse 用量统计",
-        "shortDescription": "查看模型名称、上下文和每轮订阅用量"
+      "shortDescription": "查看上下文、剩余额度和按会话分组的逐轮用量"
       }
     }
   }

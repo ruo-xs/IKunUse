@@ -8,7 +8,7 @@ const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const root = path.resolve(__dirname, '../plugins/ikunuse');
 const { total, attempts, history, transcript, selectMeter } = require('../plugins/ikunuse/src/meter.cjs');
-const { report, percent, windows } = require('../plugins/ikunuse/src/report.cjs');
+const { report, percent, windows, historyShare } = require('../plugins/ikunuse/src/report.cjs');
 const { handle } = require('../plugins/ikunuse/src/hook.cjs');
 const { readAccount, snapshot } = require('../plugins/ikunuse/src/account.cjs');
 const account = { userId:'user1', accountId:'workspace1', lifetime:10000, limits:{
@@ -251,7 +251,10 @@ test('真实插件命令跨进程并发写入，不保存对话文本', async t 
     return output;
   };
   await Promise.all(Array.from({length:8},(_,i) => run(post(i+1,'r'+i,{prompt:'DONOTSTORE_TEST'}))));
-  assert.match(JSON.parse(await run(stop)).systemMessage,/本轮本机估算 36 token/);
+  assert.equal(await run(stop),'');
+  assert.equal(await run({...stop,hook_event_name:'Interrupt'}),'');
+  assert.equal(hooks.Stop[0].hooks[0].statusMessage,undefined);
+  assert.equal(attempts(stop,path.join(home,'ikunuse')).tokens,36);
   const file = fs.readFileSync(path.join(home,'ikunuse','meter.sqlite'));
   assert.ok(!file.includes('DONOTSTORE_TEST') && !file.includes('session-a'));
 });
@@ -274,12 +277,30 @@ test('重复结束不改变历史分母或时间，降级估算不可覆盖宿�
   assert.match((await handle(degraded,dir,later)).systemMessage,/本轮 100 token.*占账户累计 1%/);
   assert.deepEqual(history(dir,account),first);
 });
+test('中断后续跑保留两次显示过的占比，重放不重复，历史只计一轮',async t=>{
+  const dir=temp(t);
+  const first=fixture(dir,[meta,record(100)]);
+  await handle({...first,hook_event_name:'Interrupt'},dir,read);
+  const next=fixture(dir,[meta,record(200)]);
+  await handle(next,dir,read);
+  await handle(next,dir,read);
+  const rows=history(dir,account);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].tokens,200);
+  assert.equal(historyShare(rows[0]),'占账户累计 2% · 原轮末占账户累计 1%（按 100 token）');
+});
+test('账户累计滞后时仍提示待同步，不保存虚构的比例',async t=>{
+  const dir=temp(t);
+  const out=await handle(fixture(dir,[meta,record(100)]),dir,async()=>({...account,lifetime:50}));
+  assert.match(out.systemMessage,/账户累计占比待同步/);
+  assert.equal(historyShare(history(dir,account)[0]),'占账户累计 未记录');
+});
 test('历史保留部分标记且允许更完整来源、同轮续写和延迟分母', t => {
   const dir = temp(t);
   const save = (meter,lifetime) => history(dir,{...account,lifetime},{event:stop,meter});
   assert.equal(save({tokens:45,partial:true,observed:true},30000).observed,2);
   assert.equal(save({tokens:100,observed:true},30000).observed,1);
-  assert.deepEqual({...save({tokens:90},10000)},{tokens:90,lifetime:10000,observed:0});
+  assert.deepEqual({...save({tokens:90},10000)},{tokens:90,lifetime:10000,observed:0,share:'0.9%'});
   assert.equal(save({tokens:200},null).lifetime,null);
   assert.equal(save({tokens:200},11000).lifetime,11000);
   assert.equal(history(dir,account).length,1);

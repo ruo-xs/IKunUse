@@ -6,6 +6,14 @@ const { createHash, randomUUID } = require('node:crypto');
 const { mergeIdentity } = require('./identity.cjs');
 
 function count(n) { return Number.isSafeInteger(n) && n >= 0 ? n : null; }
+function percent(tokens, total, digits = 6) {
+  if (count(tokens) == null || !count(total) || tokens > total) return null;
+  if (tokens === 0) return '0%';
+  const value = tokens / total * 100;
+  if (value < 10 ** -digits) return '<' + (10 ** -digits) + '%';
+  return Number(value.toFixed(digits)) + '%';
+}
+
 function total(usage) {
   if (!usage) return null;
   const explicit = count(usage.total_tokens ?? usage.totalTokens);
@@ -94,6 +102,23 @@ function ensureHistory(db, since = Date.now() - retention) {
   db.prepare('DELETE FROM history WHERE ts < ?').run(since);
 }
 
+// Keep the original footer separate from token totals that recovery may correct.
+function ensureLocalHistory(db, since) {
+  ensureHistory(db,since);
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_shares'").get()) return;
+  db.exec(`BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS account_shares (
+      owner TEXT, session TEXT, turn TEXT, shareTokens INTEGER NOT NULL, share TEXT NOT NULL,
+      PRIMARY KEY(owner,session,turn,shareTokens,share),
+      FOREIGN KEY(owner,session,turn) REFERENCES history(owner,session,turn) ON DELETE CASCADE)`);
+  const insert=db.prepare('INSERT OR IGNORE INTO account_shares VALUES(?,?,?,?,?)');
+  for (const row of db.prepare('SELECT * FROM history WHERE lifetime IS NOT NULL').iterate()) {
+    const share=percent(row.tokens,row.lifetime);
+    if (share) insert.run(row.owner,row.session,row.turn,row.tokens,share);
+  }
+  db.exec('COMMIT');
+}
+
 // Both the local and shared ledger count one row per owner/session/turn,
 // regardless of the device, retry count, or order of delivery.
 function mergeTurn(db) {
@@ -113,8 +138,13 @@ function history(dir, account, entry, limit = 20) {
   const owner = ownerKey(account);
   if (!owner) return [];
   return withDb(dir, db => {
-    ensureHistory(db,cutoff(dir));
-    if (!entry) return db.prepare('SELECT session, turn, ts, tokens, lifetime, observed FROM history WHERE owner=? ORDER BY ts DESC LIMIT ?').all(owner,limit);
+    ensureLocalHistory(db,cutoff(dir));
+    if (!entry) {
+      const rows=db.prepare('SELECT session,turn,ts,tokens,lifetime,observed FROM history WHERE owner=? ORDER BY ts DESC LIMIT ?').all(owner,limit);
+      const shares=db.prepare('SELECT shareTokens,share FROM account_shares WHERE owner=? AND session=? AND turn=? ORDER BY rowid DESC');
+      for (const row of rows) row.shares=shares.all(owner,row.session,row.turn);
+      return rows;
+    }
     const { event, meter } = entry;
     // Lower rank is better: host aggregate, local estimate, partial estimate.
     const rank = meter.partial ? 2 : Number(!!meter.observed);
@@ -122,10 +152,16 @@ function history(dir, account, entry, limit = 20) {
     const denominator = total && total >= meter.tokens ? total : null;
     const session = key([event.session_id]);
     const turn = key([event.turn_id]);
+    db.exec('BEGIN IMMEDIATE');
     mergeTurn(db)
       .run(owner, session, turn, Date.now(), meter.tokens, denominator, rank);
-    return db.prepare('SELECT tokens, lifetime, observed FROM history WHERE owner=? AND session=? AND turn=?')
+    const saved=db.prepare('SELECT tokens, lifetime, observed FROM history WHERE owner=? AND session=? AND turn=?')
       .get(owner, session, turn);
+    saved.share=percent(saved.tokens,saved.lifetime);
+    if (saved.share) db.prepare('INSERT OR IGNORE INTO account_shares VALUES(?,?,?,?,?)')
+      .run(owner,session,turn,saved.tokens,saved.share);
+    db.exec('COMMIT');
+    return saved;
   });
 }
 
@@ -253,5 +289,5 @@ function selectMeter(record, local) {
   return { ...record, ...local, thread: null, observed: true };
 }
 
-module.exports = { count, total, attempts, transcript, selectMeter, defaultDir, history,
+module.exports = { count, percent, total, attempts, transcript, selectMeter, defaultDir, history, ensureLocalHistory,
   key, turnKey, ownerKey, withDb, ensureHistory, mergeTurn, retention, retentionDays, cutoff, issue };

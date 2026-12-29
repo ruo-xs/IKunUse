@@ -4,7 +4,7 @@ const { defaultDir, ownerKey } = require('../plugins/ikunuse/src/meter.cjs');
 const { device, display, sync, pair, clientPath } = require('../plugins/ikunuse/src/sync.cjs');
 const { readAccount } = require('../plugins/ikunuse/src/account.cjs');
 const { missingIdentity } = require('../plugins/ikunuse/src/identity.cjs');
-const { percent } = require('../plugins/ikunuse/src/report.cjs');
+const { percent, historyShare } = require('../plugins/ikunuse/src/report.cjs');
 const { initialize, server } = require('./hub.cjs');
 
 function printSummary(result, local) {
@@ -21,7 +21,7 @@ function printSummary(result, local) {
     console.log(new Date(r.ts).toLocaleString('zh-CN'), '设备',r.device.slice(0,8),
       '会话',r.session.slice(0,8),'轮次',r.turn.slice(0,8),
       ['合计','估算','已知部分'][r.observed],r.tokens,'token',
-      '占当时账户累计',percent(r.tokens,r.lifetime) || '不可用',r.shared ? '多端上报，已去重':'');
+      historyShare(r),r.shared ? '多端上报，已去重':'');
   }
 }
 

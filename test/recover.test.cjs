@@ -8,6 +8,8 @@ const {handle}=require('../plugins/ikunuse/src/hook.cjs');
 const {history,withDb}=require('../plugins/ikunuse/src/meter.cjs');
 const {modelHistory}=require('../plugins/ikunuse/src/guard.cjs');
 const {recover}=require('../plugins/ikunuse/src/recover.cjs');
+const {dashboard}=require('../plugins/ikunuse/src/dashboard.cjs');
+const {historyShare}=require('../plugins/ikunuse/src/report.cjs');
 const {overview,features}=require('../plugins/ikunuse/src/features.cjs');
 const account={userId:'test-user-id',accountId:'test-workspace',lifetime:99999};
 const other={...account,accountId:'another'};
@@ -86,6 +88,7 @@ test('身份不符只存本地待核验，换账号不能直接认领，原始�
   await handle(post,dir);
   await handle({...event,hook_event_name:'Stop',transcript_path:file},dir,async()=>other);
   assert.equal(overview(dir,other).pending[0].reason,'待核验');
+  assert.equal(dashboard(dir,account).rows[0].state,'pending');
   assert.equal((await recover(dir,other)).skipped,1);
   assert.deepEqual(history(dir,other),[]);
   assert.deepEqual(overview(dir,other).rows,[]);
@@ -93,6 +96,9 @@ test('身份不符只存本地待核验，换账号不能直接认领，原始�
   await assert.rejects(recover(dir,{}),{code:'NO_OWNER'});
   await recover(dir,account);
   assert.equal(history(dir,account).length,1);
+  assert.equal(dashboard(dir,account).rows[0].state,'done');
+  assert.equal(dashboard(dir,account).rows[0].tokens,100);
+  assert.deepEqual(dashboard(dir,other).rows,[]);
   assert.equal(overview(dir,account).pending.length,0);
   assert.deepEqual(overview(dir,other).rows,[]);
 });
@@ -132,6 +138,44 @@ test('外部线程的匿名结束事件不能提前结算主线程，明确回�
   log([...rows,entry('event_msg',{type:'task_complete',thread_id:sid,turn_id:'t'},now+2)]);
   assert.equal((await recover(dir,account)).history,1);
   assert.equal(history(dir,account)[0].ts,now+2);
+});
+
+test('保存轮末原样百分比，补采修正合计后仍能区分原值，按账户隔离并随历史清理',async t=>{
+  const {dir,log,settings}=setup(t);
+  const file=log([meta(),record({turn_token_usage:{total_tokens:7627}}),end]);
+  const logged={...account,lifetime:100000000};
+  const result=await handle({...event,hook_event_name:'Stop',transcript_path:file},dir,async()=>logged);
+  const original=history(dir,account)[0];
+  assert.equal(original.shares[0].share,'0.007627%');
+  assert.equal(historyShare(original),'占账户累计 0.007627%');
+  assert.ok(result.systemMessage.includes(historyShare(original)));
+  assert.deepEqual(history(dir,other),[]);
+  log([meta(),record({turn_token_usage:{total_tokens:8100}}),end]);
+  await recover(dir,account,{force:true});
+  const corrected=history(dir,account)[0];
+  assert.equal(corrected.tokens,8100);
+  assert.equal(corrected.lifetime,null);
+  assert.equal(historyShare(corrected),'原轮末占账户累计 0.007627%（按 7,627 token）');
+  settings(1);
+  withDb(dir,db=>db.exec('UPDATE history SET ts=1'));
+  assert.deepEqual(history(dir,account),[]);
+  assert.equal(withDb(dir,db=>db.prepare('SELECT count(*) n FROM account_shares').get().n),0);
+});
+
+test('旧版有累计值的轮次可恢复占比，缺分母的轮次不套用今天的累计值',async t=>{
+  const {dir,log}=setup(t);
+  const {key,ownerKey,ensureHistory}=require('../plugins/ikunuse/src/meter.cjs');
+  withDb(dir,db=>{
+    ensureHistory(db);
+    db.prepare('INSERT INTO history VALUES(?,?,?,?,?,?,?)').run(ownerKey(account),key([sid]),key(['t']),ts,100,10000,0);
+  });
+  log([meta(),record(),end,record({turn_id:'next'}),entry('event_msg',{type:'task_complete',turn_id:'next'},ts+50)]);
+  await recover(dir,account);
+  const [late,early]=history(dir,account);
+  assert.equal(early.shares[0].share,'1%');
+  assert.equal(historyShare(early),'占账户累计 1%');
+  assert.deepEqual(late.shares,[]);
+  assert.equal(historyShare(late),'占账户累计 未记录');
 });
 
 test('补采不覆盖已核验分母、模型或不完整日志以外的用量',async t=>{

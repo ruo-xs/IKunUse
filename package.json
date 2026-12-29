@@ -1,12 +1,16 @@
 {
   "name": "ikunuse",
   "private": true,
-  "version": "1.5.3",
+  "version": "1.6.2",
   "engines": {
     "node": ">=22.13"
   },
   "scripts": {
     "test": "node --test test/*.test.cjs",
+    "desktop": "python -B plugins/ikunuse/src/desktop.py",
+    "follow:on": "python -B plugins/ikunuse/src/windows_follow.py --enable",
+    "follow:off": "python -B plugins/ikunuse/src/windows_follow.py --disable",
+    "dashboard": "python -B plugins/ikunuse/src/desktop.py --history",
     "usage": "node plugins/ikunuse/src/status.cjs",
     "history": "node --no-warnings plugins/ikunuse/src/status.cjs --history",
     "features": "node --no-warnings plugins/ikunuse/src/status.cjs --features",

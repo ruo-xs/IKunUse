@@ -1,0 +1,605 @@
+"""IKunUse desktop. All usage data comes from the local, account-filtered Node worker."""
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from PySide6.QtCore import Qt, QRectF, QSize, QProcess, QSettings, QTimer
+from PySide6.QtGui import (QPainter, QColor, QFont, QIcon, QPixmap, QLinearGradient,
+                           QFontMetrics, QShortcut, QKeySequence)
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QLabel,
+    QListWidget, QListWidgetItem, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QHeaderView,
+    QAbstractItemView, QToolTip, QLineEdit, QMenu, QStyle, QFrame, QGraphicsDropShadowEffect)
+
+INK, MUTED, BORDER = '#192239', '#69758c', '#e5e9f2'
+PURPLE, TEAL, LIGHT = '#5954df', '#098877', '#f0efff'
+CENTER = Qt.AlignCenter
+LEFT, RIGHT = Qt.AlignVCenter | Qt.AlignLeft, Qt.AlignVCenter | Qt.AlignRight
+STATES = {'active':'进行中','done':'已完成','interrupted':'已中断','pending':'待核验','unfinished':'未结算','partial':'部分记录'}
+UNSETTLED = ('pending','unfinished')
+ICONS = {
+    'history':'<path d="M3 12a9 9 0 1 0 2.5-6.2L3 8M3 3v5h5m4-1v5l3 2"/>',
+    'pin':'<path d="m14 3 7 7-2 1-4 4v4l-5-5-5-5h4l4-4zM10 14l-7 7"/>',
+    'close':'<path d="m6 6 12 12M6 18 18 6"/>',
+    'refresh':'<path d="M20 10a8 8 0 1 0-.7 6M20 4v6h-6"/>',
+    'down':'<path d="m6 9 6 6 6-6"/>',
+    'chat':'<path d="M20 14a4 4 0 0 1-4 4H9l-5 3V7a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4zM8 9h8m-8 4h5"/>',
+    'search':'<circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/>',
+    'logo':'<path stroke-width="3" d="M6 12v5m6-12v14m6-11v7"/>',
+}
+def icon(name, color=MUTED):
+    data=f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke="{color}" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8">{ICONS[name]}</svg>'
+    pix=QPixmap(64,64)
+    pix.fill(Qt.transparent)
+    p=QPainter(pix)
+    if name=='logo':
+        gradient=QLinearGradient(0,0,60,64)
+        gradient.setColorAt(0,QColor('#8374ff'))
+        gradient.setColorAt(1,QColor('#4942cc'))
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(gradient)
+        p.drawRoundedRect(QRectF(0,0,64,64),18,18)
+    QSvgRenderer(data.encode()).render(p)
+    p.end()
+    return QIcon(pix)
+
+def font(size, bold=False, numeric=False):
+    f=QFont('Segoe UI' if numeric else 'Microsoft YaHei UI')
+    f.setPixelSize(size)
+    f.setWeight(QFont.DemiBold if bold else QFont.Normal)
+    return f
+
+def text(p,x,y,w,h,value,size=13,color=INK,bold=False,align=LEFT,num=False):
+    p.setPen(QColor(color))
+    p.setFont(font(size,bold,num))
+    p.drawText(QRectF(x,y,w,h),align,str(value))
+
+def box(p,x,y,w,h,r,color):
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawRoundedRect(QRectF(x,y,w,h),r,r)
+
+def bar(p,x,y,w,value,color):
+    box(p,x,y,w,8,4,'#e9edf5')
+    if value:
+        width=max(3,w*min(100,max(0,value))/100)
+        box(p,x,y,width,8,min(4,width/2),color)
+
+def fmt(n):
+    return f'{n:,}' if n is not None else '—'
+
+def pct(n):
+    return (f'{n:.2f}'.rstrip('0').rstrip('.')+'%') if n is not None else '—'
+
+def when(ts, pattern='%m/%d %H:%M'):
+    if not ts: return '—'
+    try: return datetime.fromtimestamp(ts/1000).strftime(pattern)
+    except (ValueError, OverflowError, OSError): return '—'
+
+def context(r):
+    if r.get('capacity') and r.get('used') is not None:
+        return r['used']*100/r['capacity']
+
+def current_week(data):
+    week=data.get('week') or {}
+    if week.get('reset') and week['reset']<=datetime.now().timestamp(): return {}
+    return week
+
+def group(rows):
+    result={}
+    for row in rows: result.setdefault(row['session'],[]).append(row)
+    return result
+
+def task_status(r):
+    if r['state']=='done' and r.get('observed'): return '已估算' if r['observed']==1 else '部分记录'
+    return STATES[r['state']]
+
+def session_quota(rows, data):
+    if not rows: return ''
+    first,last=rows[-1],rows[0]
+    start=first.get('opening')
+    end=current_week(data) if last['state']=='active' else {'left':last.get('closing'),'reset':last.get('endReset')}
+    if start is None or end.get('left') is None or not first.get('startReset'):
+        return '会话期间周额度变化  —'
+    if first['startReset']!=end.get('reset'): return '会话跨重置周期'
+    if end['left']>start or any(r['state'] in UNSETTLED for r in rows): return '会话期间周额度变化  —'
+    return f"会话期间周额度  {pct(start)} → {pct(end['left'])}   ·   降低 {start-end['left']:g} 个百分点"
+
+def button(parent, kind, tip, action, color=MUTED):
+    b=QPushButton(parent)
+    b.setIcon(icon(kind,color))
+    b.setIconSize(QSize(17,17))
+    b.setToolTip(tip)
+    b.setAccessibleName(tip)
+    b.setFixedSize(28,28)
+    b.setCursor(Qt.PointingHandCursor)
+    b.clicked.connect(action)
+    b.setStyleSheet('QPushButton{border:none;border-radius:7px;background:transparent} QPushButton:hover{background:#e8eaf6} QPushButton:pressed{background:#dedffc}')
+    return b
+
+def label(value,size=13,color=INK,bold=False):
+    widget=QLabel(value)
+    widget.setFont(font(size,bold))
+    widget.setStyleSheet('color:'+color)
+    return widget
+
+class Floating(QWidget):
+    def __init__(self, app):
+        super().__init__()
+        self.app=app
+        self.pinned=True
+        self.fixed=None
+        self.setWindowTitle('IKunUse · 用量悬浮窗')
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(362,309)
+        self.card=QFrame(self)
+        self.card.setGeometry(12,10,338,283)
+        self.card.setStyleSheet('QFrame{background:white;border:1px solid #e0e3ef;border-radius:18px}')
+        shadow=QGraphicsDropShadowEffect()
+        shadow.setOffset(0,3)
+        shadow.setBlurRadius(21)
+        shadow.setColor(QColor(23,34,67,44))
+        self.card.setGraphicsEffect(shadow)
+        self.face=QWidget(self)
+        self.face.setGeometry(self.card.geometry())
+        self.face.paintEvent=self.draw
+        self.face.setCursor(Qt.ArrowCursor)
+        self.face.setMouseTracking(True)
+        self.face.mousePressEvent=self.drag
+        self.logo=icon('logo','white')
+        button(self.face,'history','按会话查看历史用量',self.open_history).move(225,11)
+        self.pin=button(self.face,'pin','取消置顶',self.toggle_pin,PURPLE)
+        self.pin.move(257,11)
+        button(self.face,'close','关闭悬浮窗',self.close).move(289,11)
+        self.session=QPushButton(self.face)
+        self.session.setGeometry(14,245,182,30)
+        self.session.setStyleSheet('QPushButton{border:none;color:#58617b;text-align:left;padding-left:5px;border-radius:6px} QPushButton:hover{background:#f2f4fb}')
+        self.session.setFont(font(12))
+        self.session.setCursor(Qt.PointingHandCursor)
+        self.session.clicked.connect(self.select_session)
+        self.session.setToolTip('切换会话，或自动跟随最新任务')
+        button(self.face,'refresh','立即刷新账户额度',app.refresh).move(292,246)
+        self.restore()
+
+    def restore(self):
+        area=QApplication.primaryScreen().availableGeometry()
+        pos=QSettings().value('position')
+        if pos and any(s.availableGeometry().contains(pos+self.rect().center()) for s in QApplication.screens()):
+            self.move(pos)
+        else: self.move(area.right()-self.width()-10,area.top()+38)
+
+    def drag(self,e):
+        if e.button()==Qt.LeftButton: self.windowHandle().startSystemMove()
+
+    def toggle_pin(self):
+        self.pinned=not self.pinned
+        self.setWindowFlag(Qt.WindowStaysOnTopHint,self.pinned)
+        self.pin.setIcon(icon('pin',PURPLE if self.pinned else MUTED))
+        self.pin.setToolTip('取消置顶' if self.pinned else '窗口置顶')
+        self.show()
+
+    def closeEvent(self,event):
+        QSettings().setValue('position',self.pos())
+        super().closeEvent(event)
+
+    def active(self):
+        return self.fixed if self.fixed in self.app.sessions else next(iter(self.app.sessions),None)
+
+    def select_session(self):
+        menu=QMenu(self)
+        for key in [None,*self.app.sessions]:
+            title='自动跟随最新任务' if key is None else f'{key[:8]}    {when(self.app.sessions[key][0]["ts"])}'
+            a=menu.addAction(title)
+            a.setCheckable(True)
+            a.setChecked(key==self.fixed)
+            a.triggered.connect(lambda checked=False,k=key:self.choose(k))
+        menu.exec(self.session.mapToGlobal(self.session.rect().bottomLeft()))
+
+    def choose(self,k):
+        self.fixed=k
+        self.redraw()
+
+    def open_history(self):
+        self.app.history.open(self.active())
+
+    def redraw(self):
+        k=self.active()
+        self.session.setText((('固定' if self.fixed==k else '会话')+'  '+k[:8]+'   ⌄') if k else '暂无会话')
+        self.face.update()
+
+    def draw(self,event):
+        p=QPainter(self.face)
+        p.setRenderHint(QPainter.Antialiasing)
+        data=self.app.data
+        rows=self.app.sessions.get(self.active(),[])
+        r=rows[0] if rows else {}
+        self.logo.paint(p,20,15,23,23)
+        text(p,51,10,78,32,'IKunUse',17,INK,True,num=True)
+        status=task_status(r) if r else ('连接中' if not data else '无数据')
+        box(p,135,17,7,7,4,TEAL if r else '#efa343')
+        text(p,148,10,70,22,status,11,MUTED)
+        text(p,20,52,145,20,'本轮用量  /  token',12,MUTED)
+        text(p,174,52,143,20,'占账户累计（估算）' if r.get('state')=='active' else '占账户累计',12,MUTED,align=RIGHT)
+        n=fmt(r.get('tokens'))
+        size=28
+        while size>14 and QFontMetrics(font(size,True,True)).horizontalAdvance(n)>164: size-=1
+        text(p,19,70,168,37,n,size,INK,True,num=True)
+        text(p,187,71,131,36,r.get('share') or '—',19,PURPLE,True,RIGHT,True)
+        week=current_week(data)
+        ctx=context(r)
+        for y,title,extra,value,color in [
+            (118,'上下文占用',fmt(r.get('used'))+' / '+fmt(r.get('capacity')),ctx,PURPLE),
+            (178,'周额度剩余',when(week['reset']*1000)+' 重置' if week.get('reset') else '',week.get('left'),TEAL)]:
+            text(p,20,y,72,21,title,13,INK,True)
+            text(p,98,y,157,21,extra,11,MUTED)
+            text(p,252,y,65,21,pct(value),14,color,True,RIGHT,True)
+            bar(p,20,y+30,297,value,color)
+        box(p,20,235,297,1,0,BORDER)
+        footer=data.get('error') or (when(data['checked'],'%H:%M:%S')+' 更新' if data.get('checked') else '正在读取额度')
+        text(p,151,247,137,25,footer,11,MUTED,align=RIGHT)
+        p.end()
+
+class Sessions(QStyledItemDelegate):
+    def sizeHint(self,opt,index): return QSize(181,69)
+    def paint(self,p,opt,index):
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        p.translate(opt.rect.topLeft())
+        w=opt.rect.width()
+        active=bool(opt.state & QStyle.State_Selected)
+        key,ts,n=index.data(Qt.UserRole)
+        if active or opt.state & QStyle.State_MouseOver:
+            box(p,0,2,w,63,10,'#e9e9ff' if active else '#edf0f7')
+        text(p,13,7,123,23,'会话  '+key[:8],14,PURPLE if active else INK,True)
+        text(p,w-65,9,52,21,f'{n} 轮',12,PURPLE if active else MUTED,align=RIGHT)
+        text(p,14,31,165,24,when(ts,'%Y/%m/%d   %H:%M'),12,MUTED,num=True)
+        p.restore()
+
+class Chart(QWidget):
+    def __init__(self, history):
+        super().__init__()
+        self.history=history
+        self.setMouseTracking(True)
+        self.setFixedHeight(137)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self,e):
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rows=self.history.rows
+        if not rows:
+            text(p,0,0,self.width(),120,'暂无可展示的用量',13,MUTED,align=CENTER)
+            return
+        w=self.width()
+        peak=max((r.get('tokens') or 0 for r in rows),default=0)
+        for i in range(3):
+            y=14+i*46
+            text(p,0,y-9,83,18,fmt(round(peak*(1-i/2))),11,MUTED,align=RIGHT,num=True)
+            box(p,96,y,w-96,1,0,BORDER)
+        step=(w-96)/len(rows)
+        width=min(32,max(1,step*.7))
+        for i,r in enumerate(reversed(rows)):
+            x=96+(i+.5)*step-width/2
+            tokens=r.get('tokens')
+            height=max(2,(tokens or 0)/max(1,peak)*92)
+            selected=len(rows)-1-i==self.history.table.currentRow()
+            box(p,x,106-height,width,height,min(width/3,4,height/2), '#cbd1db' if tokens is None else PURPLE if selected else '#aaa7fa')
+            if i==len(rows)-1 or (i%max(1,(len(rows)+7)//8)==0 and (len(rows)-1-i)*step>52):
+                text(p,min(w-51,96+(i+.5)*step-25),110,50,24,'#'+str(i+1),11,MUTED,align=CENTER,num=True)
+
+    def index(self,e):
+        return len(self.history.rows)-1-int((e.position().x()-96)*len(self.history.rows)/max(1,self.width()-96)) if e.position().x()>=96 else -1
+
+    def mouseMoveEvent(self,e):
+        i=self.index(e)
+        if 0<=i<len(self.history.rows):
+            r=self.history.rows[i]
+            QToolTip.showText(e.globalPosition().toPoint(),f'第 {len(self.history.rows)-i} 轮    {when(r["ts"])}\n{fmt(r.get("tokens"))} token     {r.get("share") or "—"}',self)
+
+    def mousePressEvent(self,e):
+        i=self.index(e)
+        if 0<=i<len(self.history.rows):
+            self.history.table.selectRow(i)
+            self.history.table.scrollToItem(self.history.table.item(i,0))
+
+class Quota(QWidget):
+    def __init__(self,history):
+        super().__init__()
+        self.history=history
+        self.setFixedHeight(100)
+    def paintEvent(self,e):
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        d=self.history.app.data
+        week=current_week(d)
+        w=self.width()
+        box(p,0,0,w,100,15,'#f5f6fc')
+        split=int(w*.46)
+        tokens=[r['tokens'] for r in self.history.rows if r.get('tokens') is not None and r['state'] not in UNSETTLED]
+        text(p,21,13,split-25,22,'本会话已记录用量  /  token',12,MUTED)
+        text(p,20,37,split-25,35,fmt(sum(tokens)) if tokens else '—',26,INK,True,num=True)
+        pending=sum(r['state'] in UNSETTLED for r in self.history.rows)
+        text(p,21,71,split-25,19,f'共 {len(self.history.rows)} 轮 · {len(tokens)} 轮计入'+(f' · {pending} 轮未结算' if pending else ''),11,MUTED)
+        box(p,split,16,1,68,0,'#dfe3ef')
+        text(p,split+24,12,155,23,'当前周额度剩余',13,INK,True)
+        text(p,w-136,10,112,27,pct(week.get('left')),19,TEAL,True,RIGHT,True)
+        bar(p,split+24,47,w-split-48,week.get('left'),TEAL)
+        reset=when(week['reset']*1000)+' 重置' if week.get('reset') else '重置时间未知'
+        text(p,split+24,65,185,21,reset,11,MUTED)
+        if d.get('short'):
+            text(p,w-201,65,177,21,'5 小时剩余 '+pct(d['short']['left']),11,TEAL,True,RIGHT)
+
+class History(QWidget):
+    def __init__(self,app):
+        super().__init__()
+        self.app=app
+        self.rows=[]
+        self.current=None
+        self.setWindowTitle('IKunUse · 用量历史')
+        self.resize(1100,748)
+        self.setMinimumSize(970,610)
+        self.setStyleSheet('QWidget{background:white;color:#192239} QScrollBar:vertical{background:transparent;width:7px} QScrollBar::handle:vertical{background:#d6daea;min-height:30px;border-radius:3px} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0}')
+        body=QHBoxLayout(self)
+        body.setContentsMargins(0,0,0,0)
+        body.setSpacing(0)
+        side=QWidget()
+        side.setFixedWidth(230)
+        side.setStyleSheet('QWidget{background:#f7f8fc}')
+        body.addWidget(side)
+        col=QVBoxLayout(side)
+        col.setContentsMargins(15,23,15,15)
+        col.setSpacing(12)
+        top=QHBoxLayout()
+        mark=QLabel()
+        mark.setPixmap(icon('logo','white').pixmap(28,28))
+        top.addSpacing(6)
+        top.addWidget(mark)
+        top.addSpacing(4)
+        top.addWidget(label('IKunUse',19,INK,True))
+        top.addStretch()
+        col.addLayout(top)
+        col.addSpacing(10)
+        self.search=QLineEdit()
+        self.search.setPlaceholderText('搜索会话编号')
+        self.search.setClearButtonEnabled(True)
+        self.search.addAction(icon('search'),QLineEdit.LeadingPosition)
+        self.search.setStyleSheet('QLineEdit{border:1px solid #dfe3f0;border-radius:9px;background:white;padding:7px;color:#424b63} QLineEdit:focus{border-color:#8782ea}')
+        self.search.textChanged.connect(self.filter)
+        col.addWidget(self.search)
+        self.count=label('',12,MUTED,True)
+        col.addWidget(self.count)
+        self.list=QListWidget()
+        self.list.setStyleSheet('QListWidget{border:none;outline:none}')
+        self.list.setItemDelegate(Sessions(self.list))
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.list.setMouseTracking(True)
+        self.list.currentItemChanged.connect(self.choose)
+        col.addWidget(self.list)
+        col.addWidget(label('  本机记录  ·  按最近活动排序',11,MUTED))
+        main=QVBoxLayout()
+        body.addLayout(main,1)
+        main.setContentsMargins(27,22,27,18)
+        main.setSpacing(12)
+        title=QHBoxLayout()
+        self.heading=label('用量历史',20,INK,True)
+        title.addWidget(self.heading)
+        title.addStretch()
+        self.stamp=label('',12,MUTED)
+        title.addWidget(self.stamp)
+        title.addWidget(button(self,'refresh','立即刷新账户额度',app.refresh))
+        floating=QPushButton(' 显示悬浮窗 ')
+        floating.setCursor(Qt.PointingHandCursor)
+        floating.clicked.connect(app.show_float)
+        floating.setStyleSheet('QPushButton{background:#efefff;color:#524cd5;font-weight:600;border:0;border-radius:8px;padding:8px} QPushButton:hover{background:#e4e3ff}')
+        title.addWidget(floating)
+        main.addLayout(title)
+        self.quota=Quota(self)
+        main.addWidget(self.quota)
+        main.addSpacing(1)
+        trend=QHBoxLayout()
+        trend.addWidget(label('逐轮消耗   /   token',14,INK,True))
+        trend.addStretch()
+        self.period=label('',12,MUTED)
+        self.period.setToolTip('会话首轮采样到末轮之间的账户变化，含其他设备和会话，不能归为本会话独用。')
+        trend.addWidget(self.period)
+        main.addLayout(trend)
+        self.chart=Chart(self)
+        main.addWidget(self.chart)
+        main.addWidget(label('任务明细',15,INK,True))
+        self.table=QTableWidget(0,7)
+        t=self.table
+        t.setHorizontalHeaderLabels(['轮次','时间','消耗 token','占账户累计','上下文','周剩余 · 起 → 止','状态'])
+        t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SingleSelection)
+        t.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        t.verticalHeader().hide()
+        t.verticalHeader().setDefaultSectionSize(39)
+        t.horizontalHeader().setFixedHeight(34)
+        t.horizontalHeader().setHighlightSections(False)
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        for i,width in [(0,53),(1,118),(4,82),(5,143),(6,79)]:
+            t.horizontalHeader().setSectionResizeMode(i,QHeaderView.Fixed)
+            t.setColumnWidth(i,width)
+        t.setShowGrid(False)
+        t.setFrameShape(QFrame.NoFrame)
+        t.setStyleSheet('QTableWidget{border:none;outline:none;selection-color:#433bc1;selection-background:#efefff} QTableWidget::item{border-bottom:1px solid #eff1f7;padding:0 2px} QHeaderView::section{background:#f6f7fb;color:#69758c;border:0;font-size:12px}')
+        t.currentCellChanged.connect(self.detail)
+        main.addWidget(t,1)
+        self.note=label('',12,MUTED)
+        self.note.setWordWrap(True)
+        self.note.setMinimumHeight(38)
+        main.addWidget(self.note)
+        QShortcut(QKeySequence('Ctrl+F'),self,activated=self.search.setFocus)
+
+    def open(self,k):
+        self.search.clear()
+        self.current=k
+        self.redraw()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def redraw(self):
+        d=self.app.data
+        self.stamp.setText(d.get('error') or (when(d['checked'],'%H:%M:%S')+' 额度更新' if d.get('checked') else '正在读取额度'))
+        self.filter()
+
+    def filter(self):
+        q=self.search.text().strip().lower()
+        ls=self.list
+        old=ls.verticalScrollBar().value()
+        ls.blockSignals(True)
+        ls.clear()
+        selected=0
+        for k,rows in self.app.sessions.items():
+            if q not in k: continue
+            item=QListWidgetItem()
+            item.setData(Qt.UserRole,(k,rows[0]['ts'],len(rows)))
+            if k==self.current: selected=ls.count()
+            ls.addItem(item)
+        self.count.setText('  会话   '+str(ls.count()))
+        ls.setCurrentRow(selected)
+        if self.current and ls.currentItem() and ls.currentItem().data(Qt.UserRole)[0]==self.current:
+            ls.verticalScrollBar().setValue(old)
+            ls.scrollToItem(ls.currentItem())
+        ls.blockSignals(False)
+        self.choose(ls.currentItem())
+
+    def choose(self,item):
+        k=item.data(Qt.UserRole)[0] if item else None
+        t=self.table
+        old=t.currentRow()
+        keep=self.rows[old]['turn'] if k==self.current and 0<=old<len(self.rows) else None
+        self.current=k
+        self.heading.setText('会话  '+k[:8] if k else '用量历史')
+        rows=self.app.sessions.get(k,[])
+        self.period.setText(session_quota(rows,self.app.data))
+        self.quota.update()
+        if rows and rows==self.rows: return
+        self.rows=rows
+        t.blockSignals(True)
+        t.setUpdatesEnabled(False)
+        t.setRowCount(len(rows))
+        sel=0
+        for i,r in enumerate(rows):
+            if r['turn']==keep: sel=i
+            left=pct(r.get('opening'))+'  →  '+pct(r.get('closing'))
+            if r.get('opening') is None and r.get('closing') is None: left='—'
+            for j,val in enumerate([f'#{len(rows)-i}',when(r['ts']),fmt(r.get('tokens')),r.get('share') or '—',pct(context(r)),left,task_status(r)]):
+                cell=QTableWidgetItem(val)
+                cell.setTextAlignment(CENTER)
+                cell.setFont(font(12 if j in [5,6] else 13,j==2,j<5))
+                cell.setForeground(QColor(TEAL if j==6 and r['state']=='done' else PURPLE if j==3 else MUTED if j in (0,1,6) else INK))
+                cell.setToolTip(val+'   ·   轮次 '+r['turn'][:8])
+                t.setItem(i,j,cell)
+        if rows: t.selectRow(sel)
+        t.setUpdatesEnabled(True)
+        t.blockSignals(False)
+        self.detail()
+
+    def detail(self):
+        self.chart.update()
+        i=self.table.currentRow()
+        if not 0<=i<len(self.rows):
+            self.note.setText('暂无任务记录')
+            return
+        r=self.rows[i]
+        movement='账户周额度变化未知'
+        if r.get('delta') is not None:
+            movement=f'账户周额度减少 {r["delta"]:g} 个百分点'
+        elif r.get('startReset') and r.get('endReset') and r['startReset']!=r['endReset']:
+            movement='跨重置周期，未计算差额'
+        previous=''.join(f'  ·  原 {fmt(s["shareTokens"])} token 占 {s["share"]}' for s in r.get('previous',[]))
+        self.note.setText('轮次 '+r['turn'][:8]+'   ·   上下文 '+fmt(r.get('used'))+' / '+fmt(r.get('capacity'))+'   ·   '+movement+previous+
+            '\n额度变化包含其他会话与设备，可能延迟。会话消耗仅累计本机该会话各轮已记录的 token。')
+
+class Desktop:
+    def __init__(self):
+        self.sessions={}
+        self.data={}
+        self.worker=QProcess()
+        self.worker.readyReadStandardOutput.connect(self.receive)
+        self.worker.errorOccurred.connect(self.offline)
+        self.worker.finished.connect(self.offline)
+        self.floating=Floating(self)
+        self.history=History(self)
+        self.buffer=bytearray()
+
+    def show_float(self):
+        self.floating.redraw()
+        self.floating.show()
+        self.floating.raise_()
+
+    def refresh(self):
+        if self.worker.state()==QProcess.NotRunning:
+            self.buffer.clear()
+            self.worker.start('node',['--no-warnings',str(Path(__file__).with_name('dashboard.cjs'))])
+        else: self.worker.write(b'refresh\n')
+
+    def receive(self):
+        self.buffer.extend(self.worker.readAllStandardOutput().data())
+        while b'\n' in self.buffer:
+            line,_,self.buffer=self.buffer.partition(b'\n')
+            self.render(json.loads(line))
+
+    def offline(self):
+        self.render({'error':'连接中断，点击刷新','rows':[]})
+
+    def render(self,data):
+        self.data=data
+        self.sessions=group(data['rows'])
+        self.floating.redraw()
+        if self.history.isVisible(): self.history.redraw()
+
+    def shutdown(self):
+        if self.worker.state()!=QProcess.NotRunning:
+            self.worker.blockSignals(True)
+            self.worker.closeWriteChannel()
+            if not self.worker.waitForFinished(1200):
+                self.worker.kill()
+                self.worker.waitForFinished(500)
+            self.worker.blockSignals(False)
+        if self.data:
+            self.render({'rows':[]})
+            self.history.redraw()
+            self.data.clear()
+            self.floating.fixed=None
+
+def create_app():
+    app=QApplication(sys.argv)
+    app.setApplicationName('IKunUse')
+    app.setOrganizationName('IKunUse')
+    app.setWindowIcon(icon('logo','white'))
+    app.setFont(font(13))
+    app.setStyle('Fusion')
+    app.setStyleSheet('QMenu{background:white;color:#192239;padding:5px;border:1px solid #dfe3ef} QMenu::item{padding:7px 25px} QMenu::item:selected{background:#efefff;color:#4942cc} QToolTip{background:#222e49;color:white;border:0;padding:6px}')
+    return app
+
+if __name__=='__main__':
+    follow=None
+    if sys.platform=='win32':
+        try:
+            from windows_follow import Follow
+        except ModuleNotFoundError:
+            if '--watch' in sys.argv: raise
+        else:
+            follow=Follow()
+            follow.request(sys.argv)
+            if not follow.primary: sys.exit(0)
+    app=create_app()
+    desktop=Desktop()
+    app.aboutToQuit.connect(desktop.shutdown)
+    if follow:
+        app.setQuitOnLastWindowClosed(False)
+        timer=QTimer(app)
+        timer.timeout.connect(lambda:follow.poll(app,desktop))
+        timer.start(1000)
+        QTimer.singleShot(0,lambda:follow.poll(app,desktop))
+    else:
+        desktop.show_float()
+        desktop.refresh()
+        if '--history' in sys.argv: desktop.history.open(None)
+    sys.exit(app.exec())

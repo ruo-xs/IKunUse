@@ -50,13 +50,15 @@ async function handle(event, dir = defaultDir(), read = readAccount) {
     return {};
   }
   if (!['Stop','Interrupt'].includes(name)) return {};
+  const started = performance.now();
   const local = write(dir,'attempts',()=>attempts(event,dir)) || {};
   const interrupted = name === 'Interrupt';
   const trace = { requests:[], selections:[event.selected_model], end:event.model };
-  const [record, account] = await Promise.all([
-    transcript(event,trace).catch(e => {issue(dir,'transcript',e);return {};}),
-    read(interrupted ? 6500 : 9500).catch(() => ({ error: '账户查询失败' }))
-  ]);
+  const record = await transcript(event,trace).catch(e => {issue(dir,'transcript',e);return {};});
+  // Codex caps Interrupt at 3s. Reserve a second for process startup and local settlement.
+  const budget = interrupted ? Math.floor(2000 - (performance.now() - started)) : 9500;
+  const account = budget > 0 ? await read(budget).catch(() => ({ error: '账户查询失败' }))
+    : { error: '账户查询超时' };
   const meter = selectMeter(record, local);
   const owner = verified(meter,account) ? ownerKey(account) : null;
   if (!meter.mismatch) {

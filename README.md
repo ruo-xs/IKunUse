@@ -1,4 +1,4 @@
-# IKunUse 1.5.2 用量统计、历史补采与模型守卫
+# IKunUse 1.5.3 用量统计、历史补采与模型守卫
 
 适用于支持本地插件钩子的 ChatGPT 桌面端和 Codex。每次主对话结束后，插件通过 `Stop` 的 `systemMessage` 在客户端提示区或事件流中显示用量，包括当前模型的有效上下文上限和估算占用比例。示例使用模拟数据。
 
@@ -20,9 +20,11 @@ codex plugin add ikunuse@ikun-local
 
 浏览器中的普通聊天、Instant、移动端或没有本地命令执行环境的云任务无法靠此插件自动显示逐轮统计。网页安装本身不会部署脚本。脚本不改写模型回复、不续写对话，也不自动信任钩子。
 
-从旧版升级时，请在每台设备将新版解压到原市场路径，覆盖旧版插件文件，执行 `codex plugin add ikunuse@ikun-local`。确认命令输出版本为 1.5.2，重启客户端并在 `/hooks` 或「设置 → Hooks」中重新审查 `SessionStart`、`UserPromptSubmit`、`PreModelRequest`、`PostModelRequest`、`Stop` 和 `Interrupt`。无需删除原数据库或重新配对。检查本机市场路径可运行 `codex plugin marketplace list`。
+从旧版升级时，请在每台设备将新版解压到原市场路径，覆盖旧版插件文件，执行 `codex plugin add ikunuse@ikun-local`。确认命令输出版本为 1.5.3，重启客户端并在 `/hooks` 或「设置 → Hooks」中重新审查 `SessionStart`、`UserPromptSubmit`、`PreModelRequest`、`PostModelRequest`、`Stop` 和 `Interrupt`。无需删除原数据库或重新配对。检查本机市场路径可运行 `codex plugin marketplace list`。
 
-两台设备分别使用本机登录信息核验用户和工作区。出现「用量查询超时」时，已核验的身份仍然有效，缺少账户累计值时不计算账户占比。出现「账户查询超时」或「备用身份查询超时」时，在出现提示的设备运行 `npm run usage`，检查本机 CLI 登录状态。正常轮末最多等 9.5 秒，中断最多等 6.5 秒。配对不会传递登录信息。
+两台设备分别使用本机登录信息核验用户和工作区。出现「用量查询超时」时，已核验的身份仍然有效，缺少账户累计值时不计算账户占比。出现「账户查询超时」或「备用身份查询超时」时，在出现提示的设备运行 `npm run usage`，检查本机 CLI 登录状态。配对不会传递登录信息。
+
+正常结束时账户查询最多等 9.5 秒。Codex 对 `Interrupt` 钩子强制执行 3 秒上限。中断时，读取本机记录和查询账户共用前 2 秒，给进程启动和本机写入留出时间。未及时核验的轮次保留在本机，后续启动或恢复会话时可从保留期内的日志补采。补采无法还原当时缺失的账户累计值。
 
 ## 补采和查询
 

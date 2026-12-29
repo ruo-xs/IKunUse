@@ -196,16 +196,22 @@ test('主线程日志夹带其他线程头时隔离外部身份、用量与匿�
   assert.equal(meter.tokens,42);
   assert.ok(!meter.contextUsed);
 });
-test('中断留出登录查询时间，离线时使用当轮额度快照，禁止前一轮回填', async t => {
+test('中断遵守宿主 3 秒上限，慢查询保留本轮快照且不污染下一轮', async t => {
+  const hooks=require('../plugins/ikunuse/hooks/hooks.json').hooks;
+  assert.equal(hooks.Interrupt[0].hooks[0].timeout,3);
+  assert.equal(hooks.Stop[0].hooks[0].timeout,14);
   const dir = temp(t);
   const limits = {type:'event_msg',payload:{type:'token_count',rate_limits:{primary:{used_percent:5,window_minutes:300}}}};
   const event = fixture(dir,[meta,record(2),limits]);
+  let budget;
   const output = await handle({...event,hook_event_name:'Interrupt'},dir,async timeout => {
-    const hook=require('../plugins/ikunuse/hooks/hooks.json').hooks.Interrupt[0].hooks[0];
-    assert.ok(timeout >= 4500 && timeout + 2000 <= hook.timeout*1000);
+    budget=timeout;
     return {error:'账户查询超时'};
   });
+  assert.ok(budget > 0 && budget <= 2000);
   assert.match(output.systemMessage,/中断.*超时.*快照.*5%/);
+  assert.match(output.systemMessage,/待核验/);
+  assert.deepEqual(history(dir,account),[]);
   assert.doesNotMatch((await handle({...event,turn_id:'later'},dir,async()=>({}))).systemMessage,/5%/);
 });
 test('账户身份与限额来自不同工作区时拒绝组合', () => {

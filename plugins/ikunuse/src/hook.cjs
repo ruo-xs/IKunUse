@@ -1,11 +1,11 @@
 'use strict';
-const { transcript, attempts, selectMeter, defaultDir, history, ownerKey, issue } = require('./meter.cjs');
+const { transcript, attempts, selectMeter, defaultDir, ownerKey, issue } = require('./meter.cjs');
 const { capture, settle, includeUnflushed } = require('./features.cjs');
 const { observe, guard } = require('./guard.cjs');
 const { readAccount } = require('./account.cjs');
 const { report, verified } = require('./report.cjs');
 const { device, display, pairing, sync } = require('./sync.cjs');
-const { track, launchSample } = require('./tasks.cjs');
+const { track, claimStop, launchSample } = require('./tasks.cjs');
 
 async function footer(dir, account, meter, interrupted, saved) {
   const text = report(meter, account, interrupted);
@@ -33,8 +33,10 @@ function write(dir,stage,action) {
 }
 
 async function handle(event, dir = defaultDir(), read = readAccount, launch) {
+  const childEvent=event?.agent_id || event?.agentId || event?.source?.subagent ||
+    ((event?.thread_id??event?.threadId) && (event.thread_id??event.threadId)!==event.session_id);
   if (event?.hook_event_name==='SessionStart') {
-    if (event.agent_id || event.source==='compact') return {};
+    if (childEvent || event.source==='compact') return {};
     const child=require('node:child_process').spawn(process.execPath,
       ['--no-warnings',require.resolve('./recover.cjs'),'--startup'],
       {windowsHide:true,detached:true,stdio:'ignore',env:{...process.env,CODEX_HOME:require('node:path').dirname(dir)}});
@@ -44,13 +46,14 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
   }
   if (![event?.session_id, event?.turn_id].every(id => typeof id === 'string' && id.trim())) return {};
   const name = event.hook_event_name;
+  if (childEvent) event={...event,thread_id:event.thread_id??event.threadId,agent_id:event.agent_id??event.agentId};
   if (['UserPromptSubmit','PreModelRequest','PostModelRequest'].includes(name)) {
     if (name !== 'UserPromptSubmit') write(dir,'capture',()=>capture(dir,event));
-    if (name === 'PostModelRequest') write(dir,'attempt',()=>attempts(event,dir));
+    if (name === 'PostModelRequest' && !childEvent) write(dir,'attempt',()=>attempts(event,dir));
     write(dir,'observe',()=>observe(event,dir));
-    if (!event.agent_id && (!event.thread_id || event.thread_id===event.session_id)) {
+    if (!childEvent) {
       const trace = name==='PostModelRequest' ? {requests:[],selections:[]} : null;
-      const record = name==='PreModelRequest' ? {} : await transcript(event,trace).catch(()=>({}));
+      const record = await transcript(event,trace,name==='PreModelRequest').catch(()=>({}));
       if (trace && !trace.requests.some(r=>r.id===event.response_id))
         write(dir,'progress',()=>includeUnflushed(dir,event,record,trace));
       write(dir,'task',()=>track(dir,event,record,null,launch));
@@ -58,14 +61,27 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
     return {};
   }
   if (!['Stop','Interrupt'].includes(name)) return {};
-  const started = performance.now();
+  const started = performance.now(), entered=Date.now();
   const local = write(dir,'attempts',()=>attempts(event,dir)) || {};
   const interrupted = name === 'Interrupt';
   const trace = { requests:[], selections:[event.selected_model], end:event.model };
   const record = await transcript(event,trace).catch(e => {issue(dir,'transcript',e);return {};});
+  if (childEvent || record.child) {
+    // Keep agent samples separate, even if the host reused the main turn ID.
+    if (childEvent && !record.mismatch) {
+      const current=await read(interrupted?1000:9000).catch(()=>({}));
+      const owner=verified(record,current)?ownerKey(current):null;
+      write(dir,'features',()=>settle(dir,event,trace,owner,record,!!owner));
+    }
+    return {};
+  }
   write(dir,'progress',()=>includeUnflushed(dir,event,record,trace));
+  const claim=ownerKey(record) && !record.identityConflict && (!record.provider || record.provider==='openai')
+    ? write(dir,'claim',()=>claimStop(dir,event,entered)) : undefined;
+  if (claim===null) return {};
   // Codex caps Interrupt at 3s. Reserve a second for process startup and local settlement.
   const budget = interrupted ? Math.floor(2000 - (performance.now() - started)) : 9500;
+  record.queryStarted=Date.now();
   const account = budget > 0 ? await read(budget).catch(() => ({ error: '账户查询失败' }))
     : { error: '账户查询超时' };
   const meter = selectMeter(record, local);
@@ -90,8 +106,9 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
       }
     }
   }
-  const saved = meter.tokens != null && owner ? write(dir,'history',()=>history(dir,account,{event,meter})) : null;
-  write(dir,'task',()=>track(dir,event,meter,account));
+  const saved=write(dir,'task',()=>track(dir,event,meter,account,null,claim));
+  if (launch===launchSample && owner && (interrupted || meter.tokens==null))
+    write(dir,'flush',()=>{if (pairing(dir,account)) launchSample(dir,'--flush','');});
   const stored = write(dir,'features',()=>{settle(dir,event,trace,owner,meter,saved?.tokens!=null);return true;});
   if (!stored) meter.guard = (meter.guard || '')+' · 特征写入失败，可运行 npm run recover';
   else if (!owner && !meter.mismatch) meter.guard += ' · 本机待核验';

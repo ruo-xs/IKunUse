@@ -10,20 +10,29 @@ function frame(owner,client,view) {
   });
   const active=rows.filter(r=>r.state==='active');
   const recent=rows.filter(r=>r.state==='done' || r.state==='interrupted').slice(0,5);
-  const tasks=[...active,...recent].slice(0,64).map(r=>({
-    session:r.session,turn:r.turn,state:r.state,ts:r.updated??r.ts,tokens:r.tokens??null,
-    started:r.started>0 && r.started<=(r.updated??r.ts)?r.started:null,
-    used:r.used??null,capacity:r.capacity??null
-  }));
+  const tasks=[...active,...recent].slice(0,64).map(r=>{
+    const ts=r.updated??r.ts, start=r.segmentStarted??r.started;
+    return {session:r.session,turn:r.turn,state:r.state,ts,tokens:r.tokens??null,
+      revision:r.revision??0,started:start>=now-retention && start<=ts && ts-start<=retention?start:null,
+      used:r.used??null,capacity:r.capacity??null};
+  });
   const left=view.week?.reset<=now/1000 ? null : view.week?.left??null;
   return JSON.stringify({owner,device:client,left,tasks});
+}
+
+// A revision is local to a device. An authoritative counter can decrease.
+function order(a,b) {
+  if (a.revision || b.revision) return (a.revision||0)-(b.revision||0);
+  return a.ts-(b.ts??b.end);
 }
 
 function overview(local,ledger,live,account,waiting=new Map()) {
   const peers=new Map(live.map(p=>[p.id,p]));
   const running=new Set();
-  const weekly=ledger.weekly && {...ledger.weekly,local,pending:[]};
-  const recorded=new Map(ledger.history.map(r=>[r.session+r.turn,r.tokens]));
+  const upgraded=ledger.evidenceVersion===2;
+  const weekly=ledger.weekly && {...ledger.weekly,local,pending:[...(ledger.weekly.pending||[])]};
+  const recorded=new Map(ledger.history.map(r=>[r.session+r.turn,r]));
+  if (upgraded) waiting.clear();
   const known=new Map(ledger.devices.map(d=>[d.id,d]));
   for (const {id,name} of live) known.set(id,{tokens:0,...known.get(id),id,name});
   const devices=[...known.values()].map(d=>{
@@ -39,36 +48,33 @@ function overview(local,ledger,live,account,waiting=new Map()) {
       const open=r.state==='active';
       const share=weekly?.shares[key];
       const own=share?.device===d.id ? share : null;
-      // A delayed progress frame must not replace a later, settled account snapshot.
-      if (open && ((old?.ts>=r.ts && old.tokens>=r.tokens) ||
-                   (own?.end>=r.ts && own.tokens>=r.tokens))) continue;
-      if (weekly && (open || r.started) && r.ts>=(waiting.get(key)?.ts??0))
-        waiting.set(key,{device:d.id,start:r.started??r.ts,ts:r.ts,end:open?null:r.ts,tokens:r.tokens});
+      if (open && ((old && order(r,old)<=0) || (own && order(r,own)<=0))) continue;
+      // Only legacy hubs need this fallback. A missing display row is not a missing receipt.
+      if (weekly && !upgraded) {
+        const id=d.id+':'+key, prior=waiting.get(id);
+        if (prior && (order(r,prior)<0 || (open && order(r,prior)===0 && prior.end!=null))) continue;
+        if (!open && r.tokens==null) waiting.delete(id);
+        else if (open || r.started) waiting.set(id,{device:d.id,key,start:r.started??r.ts,
+          ts:r.ts,end:open?null:r.ts,revision:r.revision});
+      }
       if (open) {
         active++;
         running.add(key);
         rows.set(key,{...r,share:percent(r.tokens,account.lifetime)});
-      } else if (old && old.tokens===r.tokens) {
+      } else if (old && old.tokens===r.tokens && (r.revision??0)>=(old.revision??0)) {
         Object.assign(old,{state:r.state,started:r.started,used:r.used,capacity:r.capacity});
       }
     }
     return {...d,local:d.id===local,online:!!peer,left:peer?.left,active,
       rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
   });
-  // A peer can disconnect or roll past its five recent rows before HTTPS catches up.
-  if (weekly) for (const [key,r] of waiting) {
-    const share=weekly.shares[key];
-    const tokens=share?.tokens??recorded.get(key);
-    if (running.has(key)) {
-      weekly.pending.push([r.start,null]);
-      continue;
-    }
-    r.end??=Date.now();
-    if (r.end<Date.now()-retention || (tokens!=null && tokens>=r.tokens &&
-        (share?.device!==r.device || share.end>=r.ts))) waiting.delete(key);
+  // A lost connection has no known end time. Preserve it until upload or expiry.
+  if (weekly && !upgraded) for (const [id,r] of waiting) {
+    const saved=weekly.shares[r.key]??recorded.get(r.key);
+    if (r.ts<Date.now()-retention || (saved && (saved.device!==r.device || order(r,saved)<=0))) waiting.delete(id);
     else weekly.pending.push([r.start,r.end]);
   }
-  return {status:'online',online:live.length,active:running.size,devices,weekly};
+  return {status:'online',online:live.length,active:running.size,devices,weekly,upgradeRequired:!upgraded};
 }
 
 // The dashboard calls update every two seconds, including when no tokens changed.
@@ -76,20 +82,21 @@ function createLive(dir,emit) {
   const waiting=new Map();
   let socket,identity,ledger,lastFrame,retry=0,delay=2000,lastSeen=0,flushAt=0,flushing=false;
   let account,client,latest,sent=0;
-  function reset() {
+  function reset(temporary=false) {
     const old=socket;
     socket=null;
     old?.terminate();
-    identity=ledger=lastFrame=null;
-    waiting.clear();
+    ledger=lastFrame=null;
+    if (!temporary) {identity=null;waiting.clear();}
     retry=flushAt=sent=0;
     delay=2000;
     emit(null);
   }
   function update(current,view) {
+    if (view?.error) { if (socket) reset(true);return; }
     let cfg;
     try {
-      if (!view?.error && !current?.mismatch && ownerKey(current)) cfg=pairing(dir,current);
+      if (!current?.mismatch && ownerKey(current)) cfg=pairing(dir,current);
     } catch { reset(); emit({status:'config'});return; }
     if (!cfg) { if (identity) reset(); return; }
     const id=JSON.stringify(cfg);
@@ -146,7 +153,8 @@ function createLive(dir,emit) {
       if (ledger && !flushing && Date.now()>=flushAt) {
         flushing=true;
         flushAt=Date.now()+15000;
-        sync(dir,account,{cfg,background:true,weekly:ledger.weeklyVersion===1}).then(result=>{
+        sync(dir,account,{cfg,background:true,weekly:ledger.weeklyVersion===1,
+          evidence:ledger.evidenceVersion===2}).then(result=>{
           if (result.more && !result.future) flushAt=0;
         }).catch(()=>{flushAt=Date.now()+4000;}).finally(()=>{flushing=false;});
       }
@@ -158,6 +166,6 @@ function createLive(dir,emit) {
       emit({status:e.code==='MODULE_NOT_FOUND'?'dependency':'offline'});
     }
   }
-  return {update,close:reset};
+  return {update,close:reset,suspend:()=>reset(true)};
 }
 module.exports={createLive,frame,overview};

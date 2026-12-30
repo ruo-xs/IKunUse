@@ -2,6 +2,17 @@
 
 一台服务只对应一个已核验的用户和工作区。服务端通过 HTTPS 保存近 7 天的轮次摘要，WSS 转发在线状态和实时用量。两者共用 TCP 8743、固定 IPv4 对应的自签名证书和配对密钥。客户端校验证书和 IP。建议在云防火墙仅允许自己的设备出口地址或私网访问此端口。不要把 SSH 登录信息、OpenAI 登录文件或私钥放进项目。
 
+## 现有 1.x 服务升级到 2.0
+
+先备份原服务数据和部署配置，保留现有挂载目录、证书、配对密钥与部署用户。更新完整代码后，在原项目根目录运行以下命令。已有服务无需重新初始化。
+
+```bash
+docker compose -p ikunuse -f deploy/compose.yaml up -d --build
+docker compose -p ikunuse -f deploy/compose.yaml ps
+```
+
+新版在旧表之外增加候选记录与待结算状态。首次接收每轮更新时沿用原账本和首报设备，客户端按实际收到的协议回执补传。旧客户端可继续提交基础数据。请随后逐台更新插件并重启悬浮窗，确认历史页不再提示升级，同一轮跨设备上报只记一次。完整的纠正与多段估算需要双方均为 2.0。
+
 ## 首次部署
 
 在已登录的**本机**项目目录取得账户与工作区的组合摘要。只把输出的 64 位摘要用于初始化。
@@ -27,7 +38,7 @@ docker compose -p ikunuse -f deploy/compose.yaml ps
 
 ## 维护
 
-- 更新代码后使用 `docker compose -p ikunuse -f deploy/compose.yaml up -d --build`。保留 `deploy/.env` 和整个 `/var/lib/ikunuse` 目录。容器重启后，已结算记录保留，实时状态由各端重连恢复。
+- 更新代码后使用 `docker compose -p ikunuse -f deploy/compose.yaml up -d --build`。保留 `deploy/.env` 和整个 `/var/lib/ikunuse` 目录。容器重启后，已结算记录和七天内的未决时段保留，在线状态由各端重连恢复。
 - 查看服务日志可用 `docker logs --tail 30 ikunuse-hub`。停止服务可用 `docker compose -p ikunuse -f deploy/compose.yaml stop`。
 - 配对密钥为整组设备共用，持有者可读写该组统计。任一设备丢失、配对文件泄露、服务器固定 IP 变更或证书到期时，先停止服务，妥善隔离旧数据目录，在空目录重新初始化并重新配对所有设备。证书有效期为 365 天。
 - 结束实时连接会清除在线状态。客户端执行 `npm run unpair` 可停止该安装的同步，无法撤销其他配对文件。

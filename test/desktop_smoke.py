@@ -63,6 +63,18 @@ for interval in [(now-1000,None),(now-7000,now-4999),(now-4000,now-2000)]:
     ui.render(dict(data,weekly=dict(weekly,pending=[interval])))
     assert ui.history.table.item(0,6).text()=='待结算'
     assert ui.history.table.item(0,3).text()=='0.1%'
+for state in ['pending','unfinished']:
+    uncertain=dict(rows[1],state=state,started=now-6000,ts=now-1500)
+    ui.render(dict(data,rows=[rows[0],uncertain,*rows[2:]],weekly=weekly))
+    assert ui.history.table.item(0,6).text()=='待结算'
+    assert ui.history.table.item(0,3).text()=='0.1%'
+segmented=dict(share,segments=[[now-5000,now-4500],[now-1500,now]],average=True)
+ui.render(dict(data,rows=[dict(rows[0],segmentCount=2),*rows[1:]],
+               weekly=dict(weekly,shares={'111111110':segmented},pending=[[now-4000,now-2000]])))
+assert ui.history.table.item(0,6).text()=='均速≈0.25%' and '均速' in ui.history.note.text()
+assert '2 段运行' in ui.history.note.text()
+ui.render(dict(data,weekly=dict(weekly,shares={'111111110':segmented},pending=[[now-5000,now-4500]])))
+assert ui.history.table.item(0,6).text()=='待结算'
 ui.render(data)
 assert ui.history.table.item(0,6).text()=='—'
 assert not ui.floating.grab().isNull() and not ui.history.grab().isNull()
@@ -188,8 +200,20 @@ ui.render(dict(data,rows=[dict(rows[0],updated=now,started=now-4000),*rows[1:]],
                network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=revised)))
 assert ui.history.table.item(0,6).text()=='待结算'
 assert ui.sessions['11111111'][0]['waiting']
+for revision,expected in [(5,'≈0.25%'),(6,'待结算')]:
+    settled=dict(revised,shares={'333333330':remote_share,'111111110':dict(stale,revision=5)})
+    ui.render(dict(data,rows=[dict(rows[0],updated=now,started=now-4000,revision=revision),*rows[1:]],
+                   network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=settled)))
+    assert ui.history.table.item(0,6).text()==expected
+aborted=dict(rows[0],state='interrupted',tokens=None,updated=now,started=now-4000,revision=6)
+ui.render(dict(data,rows=[aborted,*rows[1:]],
+               network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=settled)))
+assert ui.history.table.item(0,6).text()=='≈0.25%'
 ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=ledger)))
 assert ui.history.table.item(0,6).text()=='≈0.25%'
+ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=ledger,upgradeRequired=True)))
+assert '升级' in ui.history.note.text() and '0.25%' not in ui.history.table.item(0,6).text()
+assert '升级' in ui.history.device_status.text()
 ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=dict(ledger,pending=[[now-1,None]]))))
 assert ui.history.table.item(0,6).text()=='待结算'
 ui.render(dict(data,network=dict(status='online',online=1,active=0,devices=[local,dict(remote,online=False,rows=[])])))

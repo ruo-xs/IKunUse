@@ -75,29 +75,48 @@ def pct(n):
     return (f'{n:.2f}'.rstrip('0').rstrip('.')+'%') if n is not None else '—'
 
 def weekly_estimate(row):
+    if row.get('upgradeRequired'): return '需升级同步服务'
     if row.get('waiting'): return '待结算'
     s=row.get('allocation')
     if not s: return '—'
     if not s['units']: return '未归属' if s.get('partial') else '未见下降'
-    return ('部分 ' if s.get('partial') else '≈')+f"{s['units']/1e6:.6f}".rstrip('0').rstrip('.')+'%'
+    prefix='部分 ' if s.get('partial') else '均速≈' if s.get('average') else '≈'
+    return prefix+f"{s['units']/1e6:.6f}".rstrip('0').rstrip('.')+'%'
 
 def attributed(data):
     net=data.get('network') or {}
+    if net.get('upgradeRequired'):
+        def label(rows):
+            return [dict(r,upgradeRequired=True) for r in rows]
+        return dict(data,rows=label(data['rows']),network=dict(net,devices=[
+            dict(d,rows=label(d['rows'])) for d in net['devices']]))
     weekly=net.get('weekly') if net else data.get('weekly')
     if not weekly: return data
     pending=list(weekly.get('pending',[]))
+    cutoff=int(datetime.now().timestamp()*1000)-7*86400000
     for r in data['rows']:
-        if r['state']=='active':
-            pending.append((r.get('started') or r['ts'],None))
-        elif net and r['state'] in ('done','interrupted'):
+        if r['ts']<cutoff: continue
+        start=r.get('segmentStarted') or r.get('started') or r['ts']
+        if r['state'] in ('active','unfinished'):
+            pending.append((start,None))
+        elif r['state']=='pending':
+            pending.append((start,r['ts']))
+        elif net and r['state'] in ('done','interrupted') and r.get('tokens') is not None:
             s=weekly['shares'].get(r['session']+r['turn'])
-            if s and s.get('device')==weekly['local'] and r.get('updated',0)>s['end']:
-                pending.append((r.get('started') or s.get('start') or 0,r['updated']))
+            if not s or s.get('device')!=weekly['local']: continue
+            # The quota can arrive before persistence. Compare revisions when available.
+            if r.get('revision') or s.get('revision'):
+                newer=(r.get('revision') or 0)>(s.get('revision') or 0)
+            else:
+                newer=r.get('updated',0)>s['end']
+            if newer: pending.append((r.get('started') or s.get('start') or 0,r['ts']))
     def attach(r,device):
         s=weekly['shares'].get(r['session']+r['turn'])
         if not s or s.get('device')!=device or r.get('tokens')!=s['tokens'] or r['state'] in UNSETTLED: return r
         start=s.get('start') or r.get('sampled') or r.get('started') or 0
-        if r['state']=='active' or any(a<s['end'] and (b is None or start<b) for a,b in pending):
+        spans=s.get('segments') or [(start,s['end'])]
+        if r['state']=='active' or any(a<end and (b is None or begin<b)
+                                     for begin,end in spans for a,b in pending):
             return dict(r,waiting=True)
         return dict(r,allocation=s)
     result=dict(data,rows=[attach(r,weekly.get('local')) for r in data['rows']])
@@ -681,6 +700,7 @@ class History(QWidget):
         online=net.get('status')=='online'
         if online:
             status=f"在线设备  {net['online']} 台  ·  进行中 {net['active']} 项"
+            if net.get('upgradeRequired'): status+='\n请升级同步服务至 2.0.0'
         else:
             status=NETWORK.get(net.get('status'),'仅本机记录' if d else '正在读取设备状态')
         self.device_status.setText(status)
@@ -743,7 +763,9 @@ class History(QWidget):
         rows=self.sessions.get(k,[])
         self.period.setText(('该设备周剩余快照  '+pct(self.remote.get('left'))) if self.remote else session_quota(rows,self.app.data))
         self.quota.update()
-        if rows and rows==self.rows: return
+        if rows and rows==self.rows:
+            self.detail()
+            return
         self.rows=rows
         t.blockSignals(True)
         t.setUpdatesEnabled(False)
@@ -777,15 +799,20 @@ class History(QWidget):
             movement=f'账户周额度减少 {r["delta"]:g} 个百分点'
         elif r.get('startReset') and r.get('endReset') and r['startReset']!=r['endReset']:
             movement='跨重置周期，未计算差额'
+        segments=r.get('segmentCount') or len(r.get('allocation',{}).get('segments',[]))
+        if segments>1: movement+=f'  ·  {segments} 段运行'
         previous=''.join(f'  ·  原 {fmt(s["shareTokens"])} token 占 {s["share"]}' for s in r.get('previous',[]))
         net=self.app.data.get('network') or {}
         weekly=net.get('weekly') or self.app.data.get('weekly')
         note='账户变化包含其他设备。周额度按已记录任务的分段 token 估算，补传后会重算。'
-        if net.get('status')=='online' and not weekly: note='同步服务需升级至 1.8.0 才能分摊周额度。'
+        if net.get('upgradeRequired') or (net.get('status')=='online' and not weekly):
+            note='请将同步服务升级到 2.0.0，以使用新版周额度分摊。'
         if r.get('waiting'): note='有重叠任务仍在运行或等待同步，暂不分摊。'
         if r.get('allocation'):
-            period=next(p for p in weekly['totals'] if p['reset']==r['allocation']['reset'])
-            note+=f" 同周期样本未归属 {period['unassigned']/1e6:g} 个百分点。"
+            if r['allocation'].get('average'):
+                note='请求进度不完整，已按运行段内均速估算。'
+            period=next((p for p in weekly['totals'] if p['reset']==r['allocation']['reset']),None)
+            if period: note+=f" 同周期样本未归属 {period['unassigned']/1e6:g} 个百分点。"
         self.note.setText('轮次 '+r['turn'][:8]+'   ·   上下文 '+fmt(r.get('used'))+' / '+fmt(r.get('capacity'))+'   ·   '+movement+previous+'\n'+note)
 
 class Desktop:

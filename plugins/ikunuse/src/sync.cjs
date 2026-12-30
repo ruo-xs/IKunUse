@@ -5,7 +5,7 @@ const { join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isIPv4 } = require('node:net');
 const { withDb, ensureHistory, ownerKey, key, retention, cutoff } = require('./meter.cjs');
-const { progressReader,windowFor } = require('./weekly.cjs');
+const { progressReader,windowFor,legacyWindow } = require('./weekly.cjs');
 
 const batchSize = 100;
 const labelPattern = /^[\p{L}\p{N} _-]{1,32}$/u;
@@ -42,44 +42,108 @@ function pairing(dir, account) {
   return cfg.owner === ownerKey(account) ? cfg : null;
 }
 
-// Receipts identify the exact row revision that was acknowledged. An update
-// made while an earlier batch is in flight therefore remains eligible for upload.
-function pending(dir, cfg, sent, weekly) {
-  const target = key([cfg.owner, cfg.ca, cfg.host, cfg.port]);
-  return withDb(dir, db => {
+// A receipt covers the transmitted revision only. A changed request, task,
+// window or history row remains eligible even if an older upload finishes last.
+function pending(dir, cfg, mode, delivered, learned) {
+  const target=key([cfg.owner,cfg.ca,cfg.host,cfg.port]);
+  const now=Date.now(),since=now-retention;
+  return withDb(dir,db=>{
     ensureHistory(db,cutoff(dir));
-    db.exec('CREATE TABLE IF NOT EXISTS receipts (target TEXT, session TEXT, turn TEXT, ts INTEGER, tokens INTEGER, lifetime INTEGER, observed INTEGER, PRIMARY KEY(target,session,turn))');
-    db.prepare('DELETE FROM receipts WHERE ts < ?').run(Date.now() - retention);
-    if (sent) {
-      const ack = db.prepare('INSERT OR REPLACE INTO receipts VALUES(?,?,?,?,?,?,?)');
+    db.exec('CREATE TABLE IF NOT EXISTS deliveries (target TEXT,protocol INTEGER,session TEXT,turn TEXT,kind TEXT,stamp TEXT,ts INTEGER,PRIMARY KEY(target,protocol,session,turn,kind));'+
+      'CREATE TABLE IF NOT EXISTS protocols (target TEXT PRIMARY KEY,version INTEGER)');
+    if (learned!=null) db.prepare('INSERT OR REPLACE INTO protocols VALUES(?,?)').run(target,learned);
+    if (mode==null) mode=db.prepare('SELECT version FROM protocols WHERE target=?').get(target)?.version??2;
+    db.prepare('DELETE FROM deliveries WHERE ts<?').run(since);
+    if (delivered?.length) {
+      const ack=db.prepare('INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?,?,?,?)');
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const r of sent) ack.run(weekly?target+':'+r.revision:target,r.session,r.turn,r.ts,r.tokens,r.lifetime,r.observed);
+        for (const {data,signal,stamp,protocol} of delivered)
+          ack.run(target,protocol,data.session,data.turn,signal?'state':'turn',stamp,data.ts);
         db.exec('COMMIT');
-      } catch (e) { db.exec('ROLLBACK'); throw e; }
+      } catch(e) {db.exec('ROLLBACK');throw e;}
     }
+    // Keep the task and its request progress on the same SQLite snapshot.
+    db.exec('BEGIN');
     const has=table=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
-    const details=weekly && has('tasks');
-    const revision=details?'coalesce(t.updated,0)':'0';
-    const rows=db.prepare('SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed,'+revision+' revision ' +
-      (details?',t.scope,t.started,t.updated,t.state,CASE WHEN t.startOwner=h.owner AND t.tokens=h.tokens THEN t.sampled END sampled,t.startLeft opening,t.startReset,t.endLeft closing,t.endReset ':'')+
-      'FROM history h '+(details?'LEFT JOIN tasks t ON t.owner=h.owner AND t.session=h.session AND t.turn=h.turn ':'')+
-      'LEFT JOIN receipts r ON r.target='+ (weekly?"(? || ':' || "+revision+")":"?")+' AND r.session=h.session AND r.turn=h.turn AND r.ts=h.ts ' +
-      'AND r.tokens=h.tokens AND r.observed=h.observed AND r.lifetime IS h.lifetime ' +
-      'WHERE h.owner=? AND h.ts>=? AND r.turn IS NULL ORDER BY h.ts LIMIT ?').all(target,cfg.owner,Date.now()-retention,batchSize);
-    const attempts=progressReader(db);
-    return rows.map(r=>{
-      const {session,turn,ts,tokens,lifetime,observed,revision}=r;
-      const row={session,turn,ts,tokens,lifetime,observed};
-      if (r.started && r.started<=ts && r.started>=Date.now()-retention && ts-r.started<=retention) row.from=r.started;
-      if (r.updated>=Date.now()-retention && r.updated<=Date.now()+300000 && Math.abs(r.updated-ts)<=retention && ['done','interrupted','partial'].includes(r.state)) {
-        row.until=r.updated;
-        if (r.sampled>=Date.now()-retention) row.weekly=windowFor(r,attempts);
+    const details=!!mode && has('tasks'),meta=details && has('task_meta');
+    const joinMeta=meta?' LEFT JOIN task_meta m ON m.scope=t.scope ':' ';
+    const revision=meta?'coalesce(m.revision,0)':'0';
+    const queue=[];
+    // A user can close the overlay while the task is running. Persist its
+    // presence independently of the transient WSS connection and token rows.
+    if (mode===2 && details) {
+      const start=meta?"coalesce(json_extract(m.data,'$.segmentAt'),t.started)":"t.started";
+      const states=db.prepare(`SELECT t.session,t.turn,${start} started,t.updated ts,t.state,t.tokens,${revision} revision,
+        json_array(t.updated,t.state,t.tokens,${revision}) stamp
+        FROM tasks t ${joinMeta}
+        WHERE t.owner=? AND t.updated>=? AND (t.state='active' OR
+          (t.state IN ('done','interrupted') AND t.tokens IS NULL))
+          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=? AND d.protocol=2 AND d.kind='state'
+            AND d.session=t.session AND d.turn=t.turn AND d.stamp=json_array(t.updated,t.state,t.tokens,${revision}))
+        ORDER BY (t.updated>?), t.updated LIMIT ?`).all(cfg.owner,since,target,now+300000,batchSize);
+      for(const {stamp,...data} of states){
+        if (!data.started || data.started>data.ts || data.started<since) data.started=null;
+        queue.push({data,signal:true,stamp});
       }
-      Object.defineProperty(row,'revision',{value:revision});
-      return row;
-    });
+    }
+    const taskFields=details?',t.scope,t.started,t.updated,t.state,t.tokens taskTokens,'+
+      'CASE WHEN t.startOwner=h.owner AND t.tokens=h.tokens THEN t.sampled END sampled,t.startLeft opening,t.startReset,t.endLeft closing,t.endReset'+(meta?',m.revision,m.data taskMeta':''):'';
+    const stamp='json_array(h.ts,h.tokens,h.lifetime,h.observed'+(details?',t.updated,t.state,t.sampled,t.endLeft,'+revision:'')+')';
+    const rows=db.prepare(`SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed,${stamp} stamp ${taskFields}
+      FROM history h ${details?'LEFT JOIN tasks t ON t.owner=h.owner AND t.session=h.session AND t.turn=h.turn '+joinMeta:''}
+      WHERE h.owner=? AND h.ts>=? ${details?"AND (t.state IS NULL OR t.state<>'active')":''}
+        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=? AND d.protocol=? AND d.kind='turn'
+          AND d.session=h.session AND d.turn=h.turn AND d.stamp=${stamp})
+      ORDER BY (${details?'max(h.ts,coalesce(t.updated,0))':'h.ts'}>?),h.ts LIMIT ?`)
+      .all(cfg.owner,since,target,mode,now+300000,batchSize);
+    const attempts=progressReader(db);
+    for(const r of rows){
+      const {session,turn,ts,tokens,lifetime,observed}=r;
+      const data={session,turn,ts,tokens,lifetime,observed};
+      if (r.started>=since && r.started<=ts && ts-r.started<=retention) data.from=r.started;
+      if (r.updated>=since && ['done','interrupted','partial'].includes(r.state)){
+        if (r.taskMeta) require('./tasks.cjs').enrichTask(db,r,{revision:r.revision,data:r.taskMeta});
+        data.until=r.updated;
+        const w=r.sampled>=since && r.taskTokens===tokens ? windowFor(r,attempts) : null;
+        if (w?.end===r.updated) data.weekly=legacyWindow(w);
+        if(mode===2) {
+          data.evidence={revision:r.revision||0,state:r.state,confirmed:observed===0 && !!r.confirmed,window:w};
+          if (observed===1 && r.correction && r.correction.base+r.correction.added===tokens)
+            data.evidence.correction=r.correction;
+        }
+      }
+      queue.push({data,stamp:r.stamp,signal:false});
+    }
+    db.exec('COMMIT');
+    queue.sort((a,b)=>Number(future(a.data,now))-Number(future(b.data,now)));
+    return {queue,mode};
   });
+}
+
+function future(row,now){
+  return row.ts>now+300000 || row.until>now+300000;
+}
+
+function packet(queue,owner,device,manual,filter,mode){
+  const body={owner,device,query:manual,filter,rows:[]};
+  if(mode===2) Object.assign(body,{evidenceVersion:2,signals:[]});
+  let size=Buffer.byteLength(JSON.stringify(body));
+  const sent=[];
+  for (const item of queue){
+    let data=item.data;
+    let bytes=Buffer.byteLength(JSON.stringify(data))+1;
+    if (bytes>63000 && data.evidence){
+      data={...data,weekly:null,evidence:{...data.evidence,window:null}};
+      bytes=Buffer.byteLength(JSON.stringify(data))+1;
+    }
+    if (size+bytes>65536 || sent.length===batchSize) break;
+    size+=bytes;
+    (item.signal?body.signals:body.rows).push(data);
+    sent.push(item);
+  }
+  if (queue.length && !sent.length) throw new Error('任务证据超过同步上限');
+  return {body,sent};
 }
 
 function exchange(cfg, body, timeout) {
@@ -116,35 +180,44 @@ function exchange(cfg, body, timeout) {
   });
 }
 
-async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account),weekly=true } = {}) {
+async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account),weekly=true,evidence } = {}) {
   if (!cfg) return null;
-  if (cfg.owner !== ownerKey(account)) throw new Error('配对文件与当前登录用户或工作区不匹配');
-  const client = device(dir);
-  let rows = pending(dir,cfg,null,weekly);
-  let accepted = 0, expired = 0;
-  if (background && !rows.length) return {accepted:0};
-  const deadline = Date.now() + (manual ? 30000 : background ? 8000 : 1300);
+  if (cfg.owner !== ownerKey(account) || account.mismatch) throw new Error('配对文件与当前登录用户或工作区不匹配');
+  const client=device(dir);
+  const requested=!weekly?0:evidence===false?1:evidence===true?2:null;
+  let {queue,mode}=pending(dir,cfg,requested);
+  let accepted=0,expired=0;
+  if(background && !queue.length) return {accepted:0};
+  const deadline=Date.now()+(manual?30000:background?8000:1300);
   do {
-    // Remain below the original hub's 64 KiB request limit, including progress points.
-    if (rows.length>50 && rows.some(r=>r.weekly)) rows=rows.slice(0,50);
-    const timeout = deadline - Date.now();
-    if (timeout < 1) throw new Error('同步超时，请稍后重试');
-    const result = await exchange(cfg, {
-      owner:cfg.owner, device:client, rows, query:manual, filter
-    }, timeout);
-    const statuses = result.statuses;
-    accepted += statuses.filter(s=>s==='ok').length;
-    expired += statuses.filter(s=>s==='expired').length;
-    const future = statuses.filter(s=>s==='future').length;
-    // Expired rows have reached the hub's retention limit. Future timestamps
-    // remain pending. Older valid rows are always sent first.
-    const resolved = rows.filter((_,i)=>statuses[i]!=='future');
-    // An older hub can acknowledge tokens only. Keep the samples eligible for backfill.
-    weekly &&= result.weeklyVersion===1;
-    const next = rows.length ? pending(dir,cfg,resolved,weekly) : [];
-    if (!manual || !next.length || future) return {...result,accepted,expired,future,more:next.length>0};
-    rows = next;
-  } while (true);
+    const {body,sent}=packet(queue,cfg.owner,client,manual,filter,mode);
+    const timeout=deadline-Date.now();
+    if(timeout<1) throw new Error('同步超时，请稍后重试');
+    const result=await exchange(cfg,body,timeout);
+    const learned=result.evidenceVersion===2?2:result.weeklyVersion===1?1:0;
+    const protocol=Math.min(learned,mode);
+    if(protocol===2 && (result.digest!==key([body.rows,body.signals]) ||
+        !Array.isArray(result.acknowledged) || result.acknowledged.length!==body.signals.length ||
+        !result.acknowledged.every(s=>['ok','expired','future'].includes(s))))
+      throw new Error('同步证据回执无效');
+    const statuses=result.statuses,ack=[];
+    let signal=0,row=0,futureCount=0;
+    for(const item of sent){
+      if (item.signal && protocol<2) continue;
+      const status=item.signal?result.acknowledged[signal++]:statuses[row++];
+      if (status==='future'){futureCount++;continue;}
+      if (!item.signal) {
+        if (status==='ok') accepted++;
+        else expired++;
+      }
+      ack.push({...item,protocol});
+    }
+    const nextMode=requested==null?learned:Math.min(learned,requested);
+    const next=pending(dir,cfg,nextMode,ack,learned);
+    queue=next.queue;mode=next.mode;
+    if (!manual || !queue.length || futureCount)
+      return {...result,accepted,expired,future:futureCount,more:queue.length>0};
+  } while(true);
 }
 
 async function pair(dir, account, path) {

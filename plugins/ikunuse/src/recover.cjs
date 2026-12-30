@@ -2,8 +2,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
-const { key, count, total, cutoff, retentionDays, defaultDir, ownerKey, withDb, ensureLocalHistory, mergeTurn, issue } = require('./meter.cjs');
-const { features, prune, sampleWriter, assign } = require('./features.cjs');
+const { key, count, total, cutoff, retentionDays, defaultDir, ownerKey, withDb, ensureLocalHistory, measureRequests, issue } = require('./meter.cjs');
+const { features, prune, sampleWriter, assign, responseReader, includeUnflushed } = require('./features.cjs');
 const { verified } = require('./report.cjs');
 const { mergeIdentity } = require('./identity.cjs');
 const { restoreModels, name } = require('./guard.cjs');
@@ -62,7 +62,8 @@ async function parse(file,account,since) {
         if (active && (id==null || id===active.event.turn_id)) {
           if (size) active.window=size;
           active.used=total(p.info?.last_token_usage ?? p.info?.lastTokenUsage) ?? active.used;
-          active.week=quota(p.rate_limits ?? p.rateLimits) || active.week;
+          const week=quota(p.rate_limits ?? p.rateLimits);
+          if (week) {active.week=week;active.weekAt=count(Date.parse(entry.timestamp));}
         }
         continue;
       }
@@ -70,11 +71,15 @@ async function parse(file,account,since) {
       if (!request && !['turn_context','task_started','task_complete','turn_aborted'].includes(kind)) continue;
       const ts=Date.parse(entry.timestamp);
       if (!Number.isSafeInteger(ts) || ts<since || ts>Date.now()+300000) continue;
-      if (!turns.has(id)) turns.set(id,{event:{session_id:thread,turn_id:id},requests:new Map(),selections:[],child});
+      if (!turns.has(id)) turns.set(id,{event:{session_id:thread,turn_id:id},requests:new Map(),selections:[],child,segment:0});
       active=turns.get(id);
       if (kind==='task_complete' || kind==='turn_aborted') { active.done=ts; active.aborted=kind==='turn_aborted'; continue; }
       if (kind==='task_started' || kind==='turn_context') {
-        if (kind==='task_started' && active.done) { active.done=null;active.aborted=false;active.week=null; }
+        if (kind==='task_started') {
+          if (active.done) active.resumedAt=ts;
+          active.done=null;active.aborted=false;active.week=null;
+          active.segment++;
+        }
         active.started ??= ts;
         active.effort=name(p.effort) || active.effort;
         active.baseline ??= name(p.model);
@@ -92,13 +97,18 @@ async function parse(file,account,since) {
       const requestId=stable ? response : key(['log',ts,id,total(usage),p.model]);
       const tokens=total(p.turn_token_usage ?? p.turnTokenUsage);
       const replay=active.requests.has(requestId);
-      if (!replay && active.aborted && ts>=active.done) { active.done=null;active.aborted=false;active.week=null; }
-      if (!replay) active.lastId=requestId;
-      if (tokens!==null) active.maxTokens=Math.max(active.maxTokens || 0,tokens);
-      if (requestId===active.lastId && (!replay || tokens!==null)) active.tokens=tokens===null ? null : active.maxTokens;
-      if (replay && active.requests.get(requestId).usage) continue;
+      if (!replay) active.week=null;
+      if (!replay && active.aborted && ts>=active.done) {
+        active.done=null;active.aborted=false;active.week=null;active.resumedAt=ts;active.segment++;
+      }
+      if (replay) {
+        const original=active.requests.get(requestId);
+        if (tokens!==null) original.aggregate=tokens;
+        if (original.usage) continue;
+      }
       active.used=total(usage);
       active.requests.set(requestId,{id:requestId,anonymous:!stable,ts,model:name(p.model),effort:active.effort,window:active.window,
+        segment:active.segment,aggregate:tokens??active.requests.get(requestId)?.aggregate,
         usage:usage && {input_tokens:usage.input_tokens ?? usage.inputTokens,output_tokens:usage.output_tokens ?? usage.outputTokens,
           reasoning_output_tokens:usage.reasoning_output_tokens ?? usage.reasoningOutputTokens,
           cached_input_tokens:usage.cached_input_tokens ?? usage.cachedInputTokens,
@@ -110,12 +120,10 @@ async function parse(file,account,since) {
   return [...turns.values()].filter(t=>t.requests.size || (t.started && t.done));
 }
 
-function storeFile(dir,account,turns,stamp,since) {
-  const owner=ownerKey(account);
+function storeTurns(dir,owner,turns,since,read) {
   const added={history:0,models:0,incomplete:0};
   withDb(dir,db=>{
     ensureLocalHistory(db,since);
-    const save=mergeTurn(db);
     const saveTask=restoreTasks(db,since);
     let model;
     try { model=restoreModels(db,dir,owner,since); }
@@ -124,28 +132,29 @@ function storeFile(dir,account,turns,stamp,since) {
     for (const t of turns) {
       t.requests=[...t.requests.values()];
       if (t.child) continue;
-      if (!t.requests.length) { saveTask(owner,t,t.done,null); continue; }
-      const complete=t.done>=t.ts;
+      const complete=t.done && (!t.requests.length || t.done>=t.ts);
       const ts=complete ? t.done : t.ts;
-      const counts=t.requests.map(r=>total(r.usage));
-      const tokens=t.tokens ?? (counts.some(n=>n!==null) ? count(counts.reduce((s,n)=>s+(n||0),0)) : null);
-      const rank=!complete || (t.tokens==null && counts.includes(null)) ? 2 : t.tokens==null ? 1 : 0;
+      const meter=measureRequests(t.requests,t.done);
+      includeUnflushed(dir,t.event,meter,t,read);
       if (!complete && t.ts>Date.now()-1800000) {
-        saveTask(owner,t,ts,tokens,'active');
+        saveTask(owner,t,ts,meter,'active');
         added.incomplete++;
         continue;
       }
-      saveTask(owner,t,ts,tokens);
-      // Never substitute today's account lifetime for an old snapshot.
-      if (tokens!==null) {
-        added.history+=save.run(owner,key([t.event.session_id]),key([t.event.turn_id]),ts,tokens,null,rank).changes;
-        t.saved=true;
-      }
+      if (!complete) meter.partial=true;
+      added.history+=saveTask(owner,t,ts,meter,!complete?'partial':t.aborted?'interrupted':'done');
+      if (!t.requests.length) continue;
       if (model) added.models+=model(t.event,t,ts);
     }
     db.exec('COMMIT');
   });
-  features(dir,(db,scope)=>{
+  return added;
+}
+
+function storeFile(dir,account,turns,stamp,since) {
+  const owner=ownerKey(account);
+  return features(dir,(db,scope)=>{
+    const added=storeTurns(dir,owner,turns,since,responseReader(db,scope,owner));
     const write=sampleWriter(db);
     const clear=db.prepare('DELETE FROM pending WHERE scope=?');
     db.exec('BEGIN IMMEDIATE');
@@ -159,8 +168,8 @@ function storeFile(dir,account,turns,stamp,since) {
     }
     if (!added.errors && !added.incomplete) db.prepare('INSERT OR REPLACE INTO imports VALUES(?,?,?,?)').run(...stamp);
     db.exec('COMMIT');
+    return added;
   });
-  return added;
 }
 
 async function recover(dir,account,{force=false}={}) {
@@ -177,7 +186,7 @@ async function recover(dir,account,{force=false}={}) {
       try {
         const stat=fs.statSync(file);
         if (stat.mtimeMs<since) continue;
-        const id=key(['tasks-v3',installation,ownerKey(account),file]);
+        const id=key(['tasks-v4',installation,ownerKey(account),file]);
         const prior=index.get(id);
         if (!force && prior && prior.modified===stat.mtimeMs && prior.size===stat.size) { result.unchanged++; continue; }
         const turns=await parse(file,account,since);

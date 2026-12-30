@@ -4,7 +4,7 @@ const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { readAccount } = require('./account.cjs');
 const { defaultDir, ownerKey, withDb, cutoff, history, issue, percent, retention } = require('./meter.cjs');
-const { tasks, quota } = require('./tasks.cjs');
+const { tasks, quota, enrichTask } = require('./tasks.cjs');
 const { createLive } = require('./live.cjs');
 const { progressReader,windowFor,allocate } = require('./weekly.cjs');
 const { clientPath } = require('./sync.cjs');
@@ -38,13 +38,15 @@ function dashboard(dir, account, checked=Date.now()) {
   if (problem) return {error:problem[1],rows:[]};
   const owner=ownerKey(account);
   const localOnly=!statSync(clientPath(dir),{throwIfNoEntry:false});
+  const now=Date.now(), recent=now-retention, since=cutoff(dir);
   const rows=new Map();
   const details=withDb(dir,db=>{
-    tasks(db,cutoff(dir));
+    tasks(db,since);
     const data=db.prepare(`SELECT scope,session,turn,started,updated,state,tokens,used,capacity,
       CASE WHEN owner=startOwner THEN startLeft END AS opening,
       CASE WHEN owner=startOwner THEN startReset END AS startReset,
-      sampled,endLeft AS closing,endReset FROM tasks WHERE owner=? AND updated>=?`).all(owner,cutoff(dir));
+      sampled,endLeft AS closing,endReset,coalesce(m.revision,0) revision,m.data AS meta
+      FROM tasks LEFT JOIN task_meta m USING(scope) WHERE owner=? AND updated>=?`).all(owner,since);
     // An in-flight request can finish between the attempts write and the task update.
     if (data.some(r=>r.state==='active') && db.prepare("SELECT 1 FROM sqlite_master WHERE name='attempts'").get()) {
       const newest=db.prepare('SELECT tokens,ts FROM attempts WHERE turn=? AND tokens IS NOT NULL ORDER BY ts DESC LIMIT 1');
@@ -58,19 +60,35 @@ function dashboard(dir, account, checked=Date.now()) {
         }
       }
     }
-    if (localOnly) {
-      const attempts=progressReader(db);
-      for (const r of data) if (r.sampled>=Date.now()-retention) r.weekly=windowFor(r,attempts);
+    const attempts=localOnly && progressReader(db);
+    for (const r of data) {
+      // The local worker needs the evidence. Keep the full segments out of its UI output.
+      const meta=r.meta;
+      delete r.meta;
+      const evidence=enrichTask(db,{...r},{revision:r.revision,data:meta});
+      r.ended=evidence.ended;
+      if (evidence.parts?.length) {
+        r.segmentStarted=evidence.parts.at(-1).started;
+        r.segmentCount=evidence.parts.length;
+        r.firstSegment=evidence.parts[0];
+      }
+      if (localOnly && r.sampled>=recent) r.weekly=windowFor(evidence,attempts);
     }
     return data;
   });
   const week=quota(account.limits);
-  let current=week, at=checked;
+  let current=week, at=account.limitsAt??checked;
   for (const r of details) {
     delete r.scope;
     if (r.opening!=null && r.sampled>at) {current={left:r.opening,reset:r.startReset};at=r.sampled;}
-    if (r.closing!=null && r.updated>at) {current={left:r.closing,reset:r.endReset};at=r.updated;}
-    if (r.state==='active' && Date.now()-r.updated>1800000) r.state='unfinished';
+    if (r.closing!=null && r.ended>at) {current={left:r.closing,reset:r.endReset};at=r.ended;}
+    // Display the full turn after comparing the most recent segment's actual sample.
+    if (r.firstSegment) {
+      const {opening,startReset,sampled}=r.firstSegment;
+      Object.assign(r,{opening:opening??null,startReset,sampled});
+      delete r.firstSegment;
+    }
+    if (r.state==='active' && now-r.updated>1800000) r.state='unfinished';
     r.ts=r.updated;
     rows.set(r.session+r.turn,r);
   }
@@ -93,18 +111,22 @@ function dashboard(dir, account, checked=Date.now()) {
     if (r.state==='active') r.share=percent(r.tokens,account.lifetime);
     const end=r.state==='active' && at>=r.sampled ? current : {left:r.closing,reset:r.endReset};
     if (r.opening!=null && end?.left!=null && r.startReset && end.reset===r.startReset &&
-        r.opening>=end.left && r.sampled<=r.startReset*1000 && (r.state==='active'?at:r.updated)<=r.startReset*1000)
+        r.opening>=end.left && r.sampled<=r.startReset*1000 && (r.state==='active'?at:r.ended??r.updated)<=r.startReset*1000)
       r.delta=Number((r.opening-end.left).toFixed(6));
   }
   const result={week:current,short:quota(account.limits,300),checked:at,rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
   if (localOnly) {
-    const settled=result.rows.filter(r=>['done','interrupted','partial'].includes(r.state) && r.ts>=Date.now()-retention);
-    for (const r of settled) {
-      r.from=r.started;
-      if (r.observed==null || r.observed===2) r.weekly=null;
+    const turns=[];
+    for (const r of result.rows) {
+      if (r.ts>=recent && !(r.state==='interrupted' && r.tokens==null)) {
+        const unresolved=['active','unfinished','pending'].includes(r.state);
+        const ts=unresolved && r.state!=='pending'?Math.max(now,r.ts):r.ts;
+        turns.push({...r,ts,from:unresolved?r.segmentStarted??r.started:r.started,
+          weekly:unresolved || r.observed==null || r.observed===2?null:r.weekly});
+      }
+      delete r.weekly;
     }
-    result.weekly=allocate(settled);
-    for (const r of result.rows) {delete r.weekly;delete r.from;}
+    result.weekly=allocate(turns);
   }
   return result;
 }
@@ -121,7 +143,7 @@ function serve() {
   const live=createLive(dir,value=>{network=value;publish();});
   function emit(value) {
     view=value;
-    if (value.error) live.close();
+    if (value.error) live.suspend();
     publish();
   }
   function tick(force=false) {
@@ -143,7 +165,7 @@ function serve() {
         account=null;
         emit({error:'正在重试账户查询',rows:[]});
       });
-      if (ownerKey(account)!==previousOwner) live.close();
+      if (account?.mismatch || (previousOwner && ownerKey(account) && ownerKey(account)!==previousOwner)) live.close();
       checked=Date.now();
       tick(true);
     }

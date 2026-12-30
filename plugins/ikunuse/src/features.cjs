@@ -71,19 +71,29 @@ function capture(dir,event) {
   });
 }
 
-// A completed response can precede the transcript flush. Only join on stable IDs.
-function includeUnflushed(dir,event,record,trace) {
-  if (record.tokens==null || trace.partial || !trace.requests.length || trace.requests.some(r=>!r.id)) return;
-  const seen=new Set(trace.requests.map(r=>key([r.id])));
-  const live=features(dir,(db,scope)=>db.prepare(`SELECT request,tokens FROM samples
+function responseReader(db,scope,owner) {
+  const select=db.prepare(`SELECT request,tokens,ts FROM samples
     WHERE scope=? AND status='completed' AND tokens IS NOT NULL AND request NOT LIKE 'anon:%'
-    AND (owner IS NULL OR owner=?) ORDER BY ts,rowid`).all(scope(event),ownerKey(record)));
+    AND (owner IS NULL OR owner=?) ORDER BY ts,rowid`);
+  return event=>select.all(scope(event),owner);
+}
+
+// A completed response can precede the transcript flush. Only join on stable IDs.
+function includeUnflushed(dir,event,record,trace,read) {
+  if (record.tokens==null || trace.partial || !trace.requests.length || trace.requests.some(r=>!r.id || r.anonymous)) return;
+  const seen=new Set(trace.requests.map(r=>key([r.id])));
+  const live=read ? read(event) : features(dir,(db,scope)=>responseReader(db,scope,ownerKey(record))(event));
   // The host total already covers gaps before the last logged response.
   const last=live.findLastIndex(r=>seen.has(r.request));
-  if (last<0 || live[last].request!==key([trace.requests.at(-1).id])) return;
+  if (last<0 || live[last].request!==[...seen].at(-1)) return;
   for (const r of live.slice(last+1)) {
+    if (count(record.tokens+r.tokens)==null) { record.partial=true; break; }
     record.tokens+=r.tokens;
     record.contextUsed=r.tokens;
+    record.lastRequest=Math.max(record.lastRequest || 0,r.ts);
+    record.confirmed=false;
+    delete record.correction;
+    delete record.prefixes;
     record.thread=null;
     record.observed=true;
   }
@@ -130,4 +140,4 @@ function overview(dir,account) {
     return {pending,rows};
   });
 }
-module.exports = {features,prune,sampleWriter,capture,settle,overview,assign,includeUnflushed};
+module.exports = {features,prune,sampleWriter,capture,settle,overview,assign,includeUnflushed,responseReader};

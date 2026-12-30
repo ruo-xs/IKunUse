@@ -32,7 +32,7 @@ function readAccount(timeout = 9500, launch = executable, retry = true) {
         cwd: homedir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore']
       });
     } catch { return resolve({ error: '未找到 Codex CLI' }); }
-    const replies = new Map();
+    const replies = new Map(), timing={};
     const lines = createInterface({ input: child.stdout });
     const timer = setTimeout(() => finish(!replies.has(1) ? '账户查询超时' :
       fallback && !replies.has(4) ? '备用身份查询超时' : '用量查询超时'), timeout);
@@ -49,7 +49,9 @@ function readAccount(timeout = 9500, launch = executable, retry = true) {
       // A retry must not reuse quota or identity from a previous login.
       const remaining = deadline - Date.now();
       if (transient && retry && remaining > 0) return resolve(readAccount(remaining, launch, false));
-      resolve(snapshot(replies.get(1), replies.get(2), replies.get(3), fallbackError || error, replies.get(4)));
+      const result=snapshot(replies.get(1),replies.get(2),replies.get(3),fallbackError || error,replies.get(4));
+      if (result.userId && result.accountId) Object.assign(result,timing);
+      resolve(result);
     }
     child.on('error', () => finish('Codex CLI 启动失败'));
     child.stdin.on('error', () => finish('账户连接中断'));
@@ -62,9 +64,13 @@ function readAccount(timeout = 9500, launch = executable, retry = true) {
       if (closed || ![0,1,2,3,4].includes(msg?.id) || msg.method || replies.has(msg.id)) return;
       if ((msg.id !== 0 && !replies.has(0)) || (msg.id === 4 && !fallback)) return;
       replies.set(msg.id, msg.error ? undefined : msg.result);
+      // Quota and cumulative usage can arrive seconds apart, in either order.
+      if (msg.id===2 && replies.get(2)) timing.limitsAt=Date.now();
+      if (msg.id===3 && replies.get(3)) timing.lifetimeAt=Date.now();
       if (msg.id === 0) {
         if (!replies.get(0)) return finish('Codex 协议初始化失败');
         send({ method: 'initialized' });
+        timing.queryStarted=Date.now();
         send({ id: 1, method: 'account/read', params: { refreshToken: false } });
         send({ id: 2, method: 'account/rateLimits/read', params: { excludeResetCreditDetails: true } });
         send({ id: 3, method: 'account/usage/read', params: {} });

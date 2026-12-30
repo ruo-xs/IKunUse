@@ -4,7 +4,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY plugins/ikunuse/src/meter.cjs plugins/ikunuse/src/sync.cjs plugins/ikunuse/src/identity.cjs plugins/ikunuse/src/weekly.cjs ./plugins/ikunuse/src/
-COPY scripts/hub.cjs scripts/live-hub.cjs scripts/cloud.cjs ./scripts/
+COPY scripts/hub.cjs scripts/ledger.cjs scripts/live-hub.cjs scripts/cloud.cjs ./scripts/
 USER node
 EXPOSE 8743
 ENTRYPOINT ["node","--no-warnings","scripts/cloud.cjs"]

@@ -2,21 +2,27 @@
 const { count,retention } = require('../plugins/ikunuse/src/meter.cjs');
 const { hex } = require('../plugins/ikunuse/src/sync.cjs');
 
-// Live frames are ephemeral. Only the existing verified HTTPS ledger can change totals.
+// Only lifecycle markers persist. A frame can never change a token total.
+function validSignal(r) {
+  return !!r && [r.session,r.turn].every(id=>typeof id==='string' && hex.test(id)) &&
+    (r.tokens===null || count(r.tokens)!==null) && count(r.ts)>0 &&
+    (r.revision==null || count(r.revision)!==null) &&
+    (r.started==null || (count(r.started)>0 && r.started<=r.ts && r.ts-r.started<=retention)) &&
+    ['active','done','interrupted'].includes(r.state);
+}
 function telemetry(msg) {
   if (!Array.isArray(msg.tasks) || msg.tasks.length>64 ||
       (msg.left!==null && !(Number.isFinite(msg.left) && msg.left>=0 && msg.left<=100))) throw Error();
-  const tasks=msg.tasks.map(({session,turn,tokens,used,capacity,ts,state,started})=>{
-    if (![session,turn].every(id=>typeof id==='string' && hex.test(id)) ||
-        ![tokens,used,capacity].every(n=>n===null || count(n)!==null) ||
-        count(ts)===null || ts>Date.now()+300000 || !['active','done','interrupted'].includes(state)) throw Error();
-    if (started!=null && (!count(started) || started>ts)) throw Error();
-    return {session,turn,tokens,used,capacity,ts,state,started:started>=Date.now()-retention?started:null};
+  const tasks=msg.tasks.map(r=>{
+    const {session,turn,tokens,used,capacity,ts,state,started,revision=0}=r;
+    if (!validSignal(r) || ts>Date.now()+300000 ||
+        ![used,capacity].every(n=>n===null || count(n)!==null)) throw Error();
+    return {session,turn,tokens,used,capacity,ts,state,revision,started:started>=Date.now()-retention?started:null};
   });
   return {left:msg.left,tasks:tasks.filter(r=>r.ts>=Date.now()-retention)};
 }
 
-function attachLive(app,owner,authorized,validDevice,read) {
+function attachLive(app,owner,authorized,validDevice,read,observe) {
   const { WebSocketServer,WebSocket }=require('ws');
   const sockets=new WebSocketServer({noServer:true,maxPayload:32768,perMessageDeflate:false});
   const peers=new Map();
@@ -29,7 +35,7 @@ function attachLive(app,owner,authorized,validDevice,read) {
       if (!peers.size) return;
       try {
         const live=[...peers.values()].map(p=>({...p.device,...telemetry(p.frame)}));
-        const ledger=refresh ? read() : undefined;
+        const ledger=refresh ? read(live) : undefined;
         const json=JSON.stringify({owner,live,ledger});
         refresh=false;
         for (const p of peers.values()) {
@@ -60,16 +66,16 @@ function attachLive(app,owner,authorized,validDevice,read) {
           if (!ws.device && peers.has(id)) return ws.close(4001,'Device already connected');
           if (ws.device && (ws.device.id!==id || peers.get(id)!==ws)) throw Error();
           ws.frame=telemetry(msg);
-          const first=ws.device?.name!==name;
+          observe({id,name},ws.frame.tasks);
           ws.device={id,name};
           peers.set(id,ws);
-          changed(first);
+          changed();
         } catch { ws.close(1008); }
       });
       ws.on('close',()=>{
         if (ws.device && peers.get(ws.device.id)===ws) {
           peers.delete(ws.device.id);
-          changed(false);
+          changed();
         }
       });
     });
@@ -86,4 +92,4 @@ function attachLive(app,owner,authorized,validDevice,read) {
   app.on('close',()=>{clearInterval(expire);clearInterval(heartbeat);clearTimeout(pending);sockets.close();});
   return {changed};
 }
-module.exports={attachLive};
+module.exports={attachLive,validSignal};

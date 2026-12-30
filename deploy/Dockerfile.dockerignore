@@ -7,4 +7,5 @@
 !plugins/ikunuse/src/weekly.cjs
 !scripts/cloud.cjs
 !scripts/hub.cjs
+!scripts/ledger.cjs
 !scripts/live-hub.cjs

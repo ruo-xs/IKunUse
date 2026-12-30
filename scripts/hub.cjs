@@ -5,9 +5,10 @@ const { join } = require('node:path');
 const { isIPv4 } = require('node:net');
 const { randomBytes, timingSafeEqual } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { count, ensureHistory, mergeTurn, ownerKey, withDb, retention } = require('../plugins/ikunuse/src/meter.cjs');
+const { count, ensureHistory, key, ownerKey, withDb, retention } = require('../plugins/ikunuse/src/meter.cjs');
 const { config, batchSize, labelPattern, hex } = require('../plugins/ikunuse/src/sync.cjs');
-const { attachLive } = require('./live-hub.cjs');
+const { attachLive, validSignal } = require('./live-hub.cjs');
+const {validEvidence,createLedger,writer,lifecycle}=require('./ledger.cjs');
 const { validWindow,allocate } = require('../plugins/ikunuse/src/weekly.cjs');
 
 function initialize(dir, account, host, port=8743) {
@@ -47,17 +48,19 @@ function valid(payload,owner) {
       typeof payload.query !== 'boolean' || typeof payload.filter !== 'string' ||
       !/^(?:[0-9a-f-]{8,36})?$/.test(payload.filter) ||
       !Array.isArray(payload.rows) || payload.rows.length > batchSize) return false;
+  if (payload.signals!=null && (!Array.isArray(payload.signals) || payload.signals.length>batchSize ||
+      !payload.signals.every(validSignal))) return false;
   return payload.rows.every(r => r && typeof r.session === 'string' && hex.test(r.session) &&
     typeof r.turn === 'string' && hex.test(r.turn) && count(r.tokens) !== null &&
     count(r.ts) !== null && (r.from==null || (count(r.from) && r.from<=r.ts && r.ts-r.from<=retention)) &&
     (r.until==null || (count(r.until) && Math.abs(r.until-r.ts)<=retention)) &&
     (r.weekly==null || (r.observed!==2 && validWindow(r.weekly,r.tokens) && r.weekly.end===r.until &&
       Object.keys(r.weekly).every(k=>['start','end','reset','opening','closing','progress'].includes(k)))) &&
-    [0,1,2].includes(r.observed) && (r.lifetime === null ||
+    validEvidence(r) && [0,1,2].includes(r.observed) && (r.lifetime === null ||
       (count(r.lifetime) > 0 && r.lifetime >= r.tokens)));
 }
 
-function ingest(hub, {owner, device, rows, query, filter}) {
+function ingest(hub, {owner, device, rows, query, filter, signals=[], live}) {
   return withDb(hub, db => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -69,38 +72,31 @@ function ingest(hub, {owner, device, rows, query, filter}) {
       db.exec('DELETE FROM origins WHERE NOT EXISTS (SELECT 1 FROM history h WHERE h.owner=origins.owner AND h.session=origins.session AND h.turn=origins.turn)');
       db.prepare('DELETE FROM devices WHERE seen < ? AND NOT EXISTS (SELECT 1 FROM origins o WHERE o.owner=devices.owner AND o.device=devices.id)').run(Date.now()-retention);
       if (device) db.prepare('INSERT OR REPLACE INTO devices VALUES(?,?,?,?)').run(owner,device.id,device.name,Date.now());
-      const save = mergeTurn(db);
-      // A mirrored turn is credited once to its first reporter. Higher-quality
-      // totals can correct the row without moving it to another installation.
-      const assign = db.prepare('INSERT INTO origins VALUES(?,?,?,?,0) ON CONFLICT(owner,session,turn) ' +
-        'DO UPDATE SET shared=1 WHERE origins.device<>excluded.device');
-      const now = Date.now();
-      const evidence=db.prepare(`INSERT INTO weekly VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(owner,session,turn) DO UPDATE SET
-        tokens=excluded.tokens,started=excluded.started,window=excluded.window,source=excluded.source,updated=excluded.updated
-        WHERE weekly.tokens<>excluded.tokens OR (weekly.source=excluded.source AND excluded.updated>weekly.updated)
-          OR (weekly.window IS NULL AND excluded.window IS NOT NULL AND excluded.updated>=weekly.updated)
-          OR (excluded.updated=weekly.updated AND json_array_length(excluded.window,'$.progress')>json_array_length(weekly.window,'$.progress'))`);
-      const accepted=db.prepare('SELECT tokens,observed FROM history WHERE owner=? AND session=? AND turn=?');
-      const statuses = rows.map(r => {
-        if (r.ts < now - retention) return 'expired';
-        if (r.ts > now + 300000 || r.until > now + 300000) return 'future';
-        save.run(owner,r.session,r.turn,r.ts,r.tokens,r.lifetime,r.observed);
-        assign.run(owner,r.session,r.turn,device.id);
-        if (r.from || r.until) {
-          const saved=accepted.get(owner,r.session,r.turn);
-          if (saved.tokens===r.tokens && saved.observed===r.observed) {
-            const window=r.weekly?.start>=now-retention && r.weekly.end<=now+300000 ? JSON.stringify(r.weekly) : null;
-            evidence.run(owner,r.session,r.turn,r.tokens,r.from??null,window,device.id,r.until??0);
-          }
-        }
+      const now=Date.now();
+      createLedger(db,now);
+      const save=writer(db,owner,now), state=lifecycle(db,owner,now);
+      const statuses=rows.map(r=>{
+        if (r.ts<now-retention) return 'expired';
+        if (r.ts>now+300000 || r.until>now+300000 || r.evidence?.correction?.closedAt>now+300000) return 'future';
+        save(device.id,r);
+        state.record(device.id,r,true);
         return 'ok';
       });
-      const result = {owner,statuses,weeklyVersion:1};
+      const acknowledged=signals.map(r=>{
+        if (r.ts<now-retention) return 'expired';
+        if (r.ts>now+300000) return 'future';
+        state.record(device.id,r);
+        return 'ok';
+      });
+      const result={owner,statuses,weeklyVersion:1,evidenceVersion:2,acknowledged,
+        digest:key([rows,signals])};
+      if (live) for(const peer of live) peer.tasks=peer.tasks.filter(r=>state.visible(peer.id,r));
       if (query) {
         // Recompute from all retained turns, independently of display pagination and arrival order.
-        const turns=db.prepare(`SELECT h.session,h.turn,h.tokens,h.observed,max(h.ts,coalesce(w.updated,0)) ts,o.device,w.started AS "from",w.window
+        const turns=db.prepare(`SELECT h.session,h.turn,h.tokens,h.observed,max(h.ts,coalesce(w.updated,0)) ts,o.device,coalesce(a.revision,0) revision,w.started AS "from",w.window
           FROM history h JOIN origins o USING(owner,session,turn)
           LEFT JOIN weekly w ON w.owner=h.owner AND w.session=h.session AND w.turn=h.turn AND w.tokens=h.tokens
+          LEFT JOIN activity a ON a.owner=h.owner AND a.session=h.session AND a.turn=h.turn AND a.device=o.device AND a.phase=2
           WHERE h.owner=? ORDER BY ts DESC,h.session,h.turn`).all(owner);
         for (const r of turns) {
           r.weekly=JSON.parse(r.window);
@@ -118,16 +114,24 @@ function ingest(hub, {owner, device, rows, query, filter}) {
           'FROM history h JOIN origins o USING(owner,session,turn) WHERE h.owner=? AND (? IS NULL OR o.device=?) ' +
           'ORDER BY h.ts DESC,h.session,h.turn LIMIT 100').all(owner,filter ? ids[0].id : null,filter ? ids[0].id : null);
         const {shares,totals}=allocate(turns);
+        const revisions=new Map(turns.map(r=>[r.session+r.turn,r.revision]));
+        for (const r of result.history) r.revision=revisions.get(r.session+r.turn);
         // Bound the response only after attribution across the entire ledger.
+        let segmentBudget=12000;
         const visible=device ? result.history : turns.slice(0,2048);
         const selected={},resets=new Set();
         for (const r of visible) {
           const id=r.session+r.turn;
           if (!shares[id]) continue;
           selected[id]=shares[id];
+          shares[id].revision=r.revision;
+          if (shares[id].segments) {
+            segmentBudget-=shares[id].segments.length;
+            if (segmentBudget<0) delete shares[id].segments;
+          }
           resets.add(shares[id].reset);
         }
-        result.weekly={shares:selected,totals:totals.filter(p=>resets.has(p.reset))};
+        result.weekly={shares:selected,pending:state.pending(),totals:totals.filter(p=>resets.has(p.reset))};
       }
       db.exec('COMMIT');
       return result;
@@ -163,13 +167,14 @@ function server(dir) {
       }
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       if (!valid(payload,cfg.owner)) return end(400);
-      end(200,ingest(hub,payload));
-      if (payload.rows.length) live.changed();
+      end(200,ingest(hub,{...payload,live:undefined}));
+      if (payload.rows.length || payload.signals?.length) live.changed();
     } catch { end(400); }
   });
   app.maxConnections=128;
-  const live=attachLive(app,cfg.owner,authorized,validDevice,()=>
-    ingest(hub,{owner:cfg.owner,rows:[],query:true,filter:''}));
+  const live=attachLive(app,cfg.owner,authorized,validDevice,
+    peers=>ingest(hub,{owner:cfg.owner,rows:[],query:true,filter:'',live:peers}),
+    (device,signals)=>ingest(hub,{owner:cfg.owner,device,rows:[],signals,query:false}));
   return {app,host:cfg.host,port:cfg.port};
 }
 

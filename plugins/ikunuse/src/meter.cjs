@@ -72,10 +72,14 @@ function withDb(dir, action, file = 'meter.sqlite') {
 
 // Device-local fallback for hosts with no transcript or a delayed flush.
 // No prompt, response text, account identifier or plain thread ID is retained.
+function ensureAttempts(db) {
+  db.exec('CREATE TABLE IF NOT EXISTS attempts (turn TEXT, request TEXT, tokens INTEGER, ts INTEGER, PRIMARY KEY(turn,request))');
+}
+
 function attempts(event, dir) {
   const turn = turnKey(event);
   return withDb(dir, db => {
-    db.exec('CREATE TABLE IF NOT EXISTS attempts (turn TEXT, request TEXT, tokens INTEGER, ts INTEGER, PRIMARY KEY(turn,request))');
+    ensureAttempts(db);
     if (event.hook_event_name === 'PostModelRequest') {
       const tokens = total(event.token_usage);
       if (tokens == null && event.status !== 'completed') return {};
@@ -103,10 +107,12 @@ function ensureHistory(db, since = Date.now() - retention) {
 }
 
 // Keep the original footer separate from token totals that recovery may correct.
-function ensureLocalHistory(db, since) {
+function ensureLocalHistory(db, since, inTransaction=false) {
   ensureHistory(db,since);
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_shares'").get()) return;
-  db.exec(`BEGIN IMMEDIATE;
+  const own=!inTransaction;
+  if (own) db.exec('BEGIN IMMEDIATE');
+  db.exec(`
     CREATE TABLE IF NOT EXISTS account_shares (
       owner TEXT, session TEXT, turn TEXT, shareTokens INTEGER NOT NULL, share TEXT NOT NULL,
       PRIMARY KEY(owner,session,turn,shareTokens,share),
@@ -116,7 +122,7 @@ function ensureLocalHistory(db, since) {
     const share=percent(row.tokens,row.lifetime);
     if (share) insert.run(row.owner,row.session,row.turn,row.tokens,share);
   }
-  db.exec('COMMIT');
+  if (own) db.exec('COMMIT');
 }
 
 // Both the local and shared ledger count one row per owner/session/turn,
@@ -132,6 +138,16 @@ function mergeTurn(db) {
          OR (excluded.observed = history.observed AND excluded.tokens > history.tokens)
          OR (excluded.observed = history.observed AND excluded.tokens = history.tokens
              AND history.lifetime IS NULL AND excluded.lifetime IS NOT NULL)`);
+}
+
+function readSaved(db, owner, session, turn) {
+  const saved=db.prepare('SELECT tokens, lifetime, observed FROM history WHERE owner=? AND session=? AND turn=?')
+    .get(owner, session, turn);
+  if (!saved) return;
+  saved.share=percent(saved.tokens,saved.lifetime);
+  if (saved.share) db.prepare('INSERT OR IGNORE INTO account_shares VALUES(?,?,?,?,?)')
+    .run(owner,session,turn,saved.tokens,saved.share);
+  return saved;
 }
 
 function history(dir, account, entry, limit = 20) {
@@ -155,19 +171,60 @@ function history(dir, account, entry, limit = 20) {
     db.exec('BEGIN IMMEDIATE');
     mergeTurn(db)
       .run(owner, session, turn, Date.now(), meter.tokens, denominator, rank);
-    const saved=db.prepare('SELECT tokens, lifetime, observed FROM history WHERE owner=? AND session=? AND turn=?')
-      .get(owner, session, turn);
-    saved.share=percent(saved.tokens,saved.lifetime);
-    if (saved.share) db.prepare('INSERT OR IGNORE INTO account_shares VALUES(?,?,?,?,?)')
-      .run(owner,session,turn,saved.tokens,saved.share);
+    const saved=readSaved(db,owner,session,turn);
     db.exec('COMMIT');
     return saved;
   });
 }
 
+// A host total covers its own response and the entire prefix, never a later response.
+// Both the live hook and full-file recovery use the same ordered, deduplicated stream.
+function measureRequests(requests,closedAt,truncated=false) {
+  const seen=new Map();
+  for (const r of requests) {
+    const id=r.id || r;
+    const prior=seen.get(id);
+    if (!prior) seen.set(id,r);
+    else {
+      if (r.aggregate!=null) {prior.aggregate=r.aggregate;prior.thread=r.thread;}
+      if (total(prior.usage)===null) prior.usage=r.usage;
+    }
+  }
+  const rows=Array.from(seen.values());
+  if (!rows.length) return {};
+  const last=rows.at(-1);
+  const valid=rows.every(r=>count(r.ts)>0);
+  const result={lastRequest:valid ? rows.reduce((max,r)=>Math.max(max,r.ts),0) : null};
+  const stable=!truncated && rows.every(r=>typeof r.id==='string' && r.id && !r.anonymous);
+  const prefix=rows.findLastIndex(r=>r.aggregate!=null);
+  const anchor=rows[prefix];
+  const tail=rows.slice(prefix+1);
+  const amounts=tail.map(r=>total(r.usage));
+  const missing=amounts.includes(null);
+  const added=amounts.reduce((sum,n)=>sum+(n??0),0);
+  if (!anchor && !amounts.some(n=>n!=null)) return result;
+  result.tokens=count((anchor?.aggregate??0)+added);
+  if (result.tokens===null) return result;
+  const ordered=valid && rows.every((r,i)=>!i || r.ts>=rows[i-1].ts);
+  const onePart=rows.every(r=>r.segment===last.segment);
+  const complete=stable && ordered && onePart && result.lastRequest<=closedAt;
+  if (complete) result.prefixes=rows.slice(0,-1).filter(r=>r.aggregate!=null).map(r=>r.aggregate);
+  if (!tail.length) {
+    result.thread=anchor.thread;
+    result.confirmed=stable;
+  } else {
+    result.observed=true;
+    result.partial=missing || !stable;
+    result.thread=null;
+    if (complete && !missing && anchor?.aggregate>0 && added>0)
+      result.correction={base:anchor.aggregate,added,requests:tail.length,lastAt:result.lastRequest,closedAt};
+  }
+  return result;
+}
+
 // Bound I/O even for multi-gigabyte chats. The first line carries the owner,
 // the most recent records near EOF carry the cumulative counters.
-function readLines(path, trace) {
+function readLines(path, trace, headerOnly) {
   const fd = openSync(path, 'r');
   try {
     const { size } = fstatSync(fd);
@@ -176,6 +233,12 @@ function readLines(path, trace) {
       return buf.toString('utf8', 0, readSync(fd, buf, 0, length, pos));
     };
     const limit = 8 * 1024 * 1024;
+    if (headerOnly) {
+      const first=chunk(0,Math.min(size,65536));
+      if (first.includes('\n') || first.length===size) return [first.split('\n',1)[0]];
+      const head=chunk(0,Math.min(size,limit));
+      return [head.includes('\n') || size<=limit ? head.split('\n',1)[0] : null];
+    }
     if (size <= limit) return chunk(0, size).split('\n');
     if (trace) trace.partial = true;
     const first = 1024 * 1024;
@@ -189,15 +252,16 @@ function readLines(path, trace) {
 
 // Only accept a host-supplied aggregate keyed by BOTH thread and turn.
 // Never difference consecutive account snapshots, nor reuse the preceding turn.
-async function transcript(event, trace) {
+async function transcript(event, trace, headerOnly=false) {
   const path = event.transcript_path;
   if (typeof path !== 'string' || !isAbsolute(path)) return {};
   const result = {};
-  let active, primary = false, foreign = false;
+  const requests=[];
+  let active, primary = false, foreign = false, segment=0, closedAt;
   const thread = event.thread_id || event.session_id;
-  for (const line of readLines(path,trace)) {
+  for (const line of readLines(path,trace,headerOnly)) {
     if (line === null) { result.headerTooLarge = true; continue; }
-    if (!/token_usage_record|session_meta|task_started|token_count|turn_context|compacted/.test(line)) continue;
+    if (!/token_usage_record|session_meta|task_started|task_complete|turn_aborted|token_count|turn_context|compacted/.test(line)) continue;
     let entry;
     try { entry = JSON.parse(line.trimStart()); } catch { continue; }
     const p = entry?.payload;
@@ -208,6 +272,7 @@ async function transcript(event, trace) {
       if (foreign && !primary) return { mismatch: true };
       if (foreign) { active = null; continue; }
       primary = true;
+      if (p.source?.subagent) result.child=true;
       mergeIdentity(result, [p.creator_user_id,p.creatorUserId], [p.creator_account_id,p.creatorAccountId]);
       for (const provider of [p.model_provider,p.modelProvider]) {
         if (!provider) continue;
@@ -218,10 +283,11 @@ async function transcript(event, trace) {
     const turnId = p.turn_id ?? p.turnId;
     const threadId = p.thread_id ?? p.threadId ?? p.session_id ?? p.sessionId;
     const started = entry.type === 'event_msg' && p.type === 'task_started';
+    const closed=entry.type==='event_msg' && (p.type==='task_complete'||p.type==='turn_aborted');
     const request = entry.type === 'token_usage_record';
     const snapshot = entry.type === 'event_msg' && p.type === 'token_count';
     const compacted = entry.type === 'compacted' || (entry.type === 'event_msg' && p.type === 'context_compacted');
-    if (!request && !started && !snapshot && !compacted && entry.type !== 'turn_context') continue;
+    if (!request && !started && !closed && !snapshot && !compacted && entry.type !== 'turn_context') continue;
     // Anonymous snapshots belong to the last explicitly identified thread and turn.
     const agent = p.agent_id ?? p.agentId;
     if (((request || threadId != null) && threadId !== thread) || (agent != null && agent !== event.agent_id)) {
@@ -232,6 +298,12 @@ async function transcript(event, trace) {
     foreign = false;
     if (turnId != null || request || started || entry.type === 'turn_context') active = turnId;
     if (active !== event.turn_id) continue;
+    if (closed) {closedAt=count(Date.parse(entry.timestamp));continue;}
+    if (started) {
+      segment++;
+      closedAt=null;
+      result.limits=result.limitsAt=null;
+    }
 
     const info = snapshot ? p.info : p;
     const size = count(info?.model_context_window ?? info?.modelContextWindow);
@@ -243,8 +315,6 @@ async function transcript(event, trace) {
         trace.selections.push(p.selected_model);
         trace.effort ??= p.effort;
       }
-      if (request) trace.requests.push({ model:p.model, id:p.response_id ?? p.responseId,
-        usage:p.usage, ts:Date.parse(entry.timestamp), effort:p.effort ?? trace.effort, window:size || result.contextWindow });
       if (size) trace.initialWindow ??= size;
     }
     if (started || (p.model && result.model && p.model !== result.model)) {
@@ -263,16 +333,21 @@ async function transcript(event, trace) {
     // A single request measures the live context. Turn and thread totals count repeated inputs.
     if (request) {
       result.contextUsed = total(p.usage);
-      const tokens = total(p.turn_token_usage ?? p.turnTokenUsage);
-      if (tokens !== null) {
-        result.tokens = tokens;
-        result.thread = total(p.thread_token_usage ?? p.threadTokenUsage);
-      }
+      // Even a same-millisecond prior snapshot precedes this response in the log.
+      result.limitsAt=null;
+      const row={model:p.model,id:p.response_id ?? p.responseId,usage:p.usage,ts:Date.parse(entry.timestamp),
+        effort:p.effort ?? trace?.effort,window:size || result.contextWindow,segment,
+        aggregate:total(p.turn_token_usage ?? p.turnTokenUsage),thread:total(p.thread_token_usage ?? p.threadTokenUsage)};
+      requests.push(row);
+      trace?.requests.push(row);
     }
     if (snapshot) {
       const last = info?.last_token_usage ?? info?.lastTokenUsage;
       if (last) result.contextUsed = total(last);
-      if (p.rate_limits || p.rateLimits) result.limits = p.rate_limits ?? p.rateLimits;
+      if (p.rate_limits || p.rateLimits) {
+        result.limits = p.rate_limits ?? p.rateLimits;
+        result.limitsAt=count(Date.parse(entry.timestamp));
+      }
     }
   }
   if (event.model && result.model && event.model !== result.model) {
@@ -280,6 +355,8 @@ async function transcript(event, trace) {
     result.contextUsed = null;
   }
   result.model = event.model || result.model;
+  if (closedAt) result.closedAt=closedAt;
+  Object.assign(result,measureRequests(requests,closedAt,trace?.partial));
   return result;
 }
 
@@ -289,5 +366,5 @@ function selectMeter(record, local) {
   return { ...record, ...local, thread: null, observed: true };
 }
 
-module.exports = { count, percent, total, attempts, transcript, selectMeter, defaultDir, history, ensureLocalHistory,
+module.exports = { count, percent, total, attempts, ensureAttempts, measureRequests, transcript, selectMeter, defaultDir, history, ensureLocalHistory,readSaved,
   key, turnKey, ownerKey, withDb, ensureHistory, mergeTurn, retention, retentionDays, cutoff, issue };

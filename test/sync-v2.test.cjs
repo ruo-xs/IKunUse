@@ -283,7 +283,7 @@ test('旧设备时钟偏快的低修订不能结束另一台设备的同轮新�
   assert.deepEqual(report.weekly.pending,[[start,null]]);
 });
 
-test('Stop 先读到稳定前缀，补齐结束日志后本地和远端都能纠正，旧回执按本机保留期清理',async t=>{
+for(const completed of [true,false]) test('补齐稳定前缀后同步修正并清理旧回执，首次结束标记'+(completed?'已到':'未到'),async t=>{
   const {dir,file}=await setup(t),local=join(dir,'ikunuse');
   const {handle}=require('../plugins/ikunuse/src/hook.cjs');
   const {recover}=require('../plugins/ikunuse/src/recover.cjs');
@@ -300,14 +300,30 @@ test('Stop 先读到稳定前缀，补齐结束日志后本地和远端都能纠
   log(1,'event_msg',{type:'task_started',turn_id});
   const record={thread_id:session_id,turn_id,usage:{total_tokens:5000}};
   log(100,'token_usage_record',{...record,response_id:'first',turn_token_usage:record.usage});
+  if (completed) log(300,'event_msg',{type:'task_complete',turn_id});
   await handle({session_id,turn_id,transcript_path,hook_event_name:'Stop'},local,async()=>account);
   const query=()=>sync(local,account,{manual:true});
   assert.equal((await query()).history[0].tokens,5000);
   log(200,'token_usage_record',{...record,response_id:'last'});
-  log(300,'event_msg',{type:'task_complete',turn_id});
+  if (!completed) log(300,'event_msg',{type:'task_complete',turn_id});
   await recover(local,account);
   assert.equal(history(local,account)[0].tokens,10000);
   assert.equal((await query()).history[0].tokens,10000);
   assert.equal((await query()).accepted,0);
   assert.equal(withDb(local,db=>db.prepare('SELECT count(*) n FROM receipts').get().n),0);
+});
+
+test('修正只替代本设备同一次结算，不覆盖独立完整终值或不同时间的账目',async t=>{
+  const {post}=await setup(t);
+  const first=modern('protected',1);
+  first.tokens=5000;
+  const correction=modern('protected',2);
+  correction.observed=1;
+  correction.evidence.confirmed=false;
+  correction.evidence.correction={base:5000,added:5000,requests:1,lastAt:base+800000,closedAt:first.ts};
+  await post(a,[first]);
+  assert.equal((await post(a,[{...correction,ts:first.ts+200}])).history[0].tokens,5000);
+  assert.equal((await post(b,[correction])).history[0].tokens,5000);
+  assert.equal((await post(a,[{...correction,evidence:{...correction.evidence,revision:3}}])).history[0].tokens,10000);
+  assert.equal((await post(b,[{...first,evidence:{...first.evidence,revision:4}}])).history[0].tokens,5000);
 });

@@ -74,8 +74,11 @@ function writer(db,owner,now){
     if (i!==-1){
       const old=rows[i];
       if (candidate.revision<old.revision) return;
-      if (old.observed===0 && candidate.observed!==0 && old.state==='done' &&
-          (old.confirmed || candidate.correction?.base!==old.tokens)) return;
+      // An end marker can reach the log before the final response. A proven
+      // tail may repair only this installation's exact, earlier settlement.
+      const repair=candidate.revision>old.revision && candidate.ts===old.ts &&
+        candidate.correction?.base===old.tokens && candidate.correction.lastAt<=old.ts;
+      if (old.observed===0 && candidate.observed!==0 && old.state==='done' && !repair) return;
       if (candidate.revision===old.revision){
         // Unversioned clients may deliver a replay after an authoritative correction.
         candidate.id=key([candidate]);

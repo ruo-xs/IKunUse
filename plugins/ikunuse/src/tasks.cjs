@@ -222,11 +222,15 @@ function track(dir,event,record,account,launch,claim) {
     const firstAfterScan=claim && meta.awaitingStop && claim.entered>=meta.awaitingStop &&
       claim.entered-meta.awaitingStop<=10000 && record.closedAt===meta.awaitingStop;
     const inFlight=claim && meta.recovered===claim.id;
-    const verifiedLater=ok && old.state==='pending' && !resume;
+    // An unbound, still-flushing transcript can acquire its identity during
+    // the same close. An already identified task never gets this grace period.
+    const arrivedHeader=!old.owner && old.state==='pending' && claim &&
+      claim.entered>=old.updated && claim.entered-old.updated<=2000;
+    const verifiedLater=ok && old.state==='pending' && !resume && !arrivedHeader;
     if (final) delete meta.awaitingStop;
     const legacy=ok && added && db.prepare('SELECT 1 FROM history WHERE owner=? AND session=? AND turn=?')
       .get(owner,old.session,old.turn);
-    const fresh=ok && !legacy && !meta.live && (old.state==='active' || resume || inFlight || firstAfterScan);
+    const fresh=ok && !legacy && !meta.live && (old.state==='active' || resume || inFlight || firstAfterScan || arrivedHeader);
     if (ok) {
       const measured=saveTurn(db,{...old,owner},meta,record,verifiedLater?old.updated:now,fresh,account.lifetime);
       saved=measured.saved;

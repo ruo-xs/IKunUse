@@ -8,7 +8,8 @@ const { verified } = require('./report.cjs');
 const { mergeIdentity } = require('./identity.cjs');
 const { restoreModels, name } = require('./guard.cjs');
 const { readAccount, executable } = require('./account.cjs');
-const { restoreTasks, quota } = require('./tasks.cjs');
+const { restoreTasks, restoreShort, quota } = require('./tasks.cjs');
+const { logShort, beforeResponse, ensureShort } = require('./short-samples.cjs');
 
 function* files(dir) {
   if (!fs.existsSync(dir) || fs.lstatSync(dir).isSymbolicLink()) return;
@@ -17,6 +18,12 @@ function* files(dir) {
     if (entry.isDirectory()) yield* files(file);
     else if (entry.isFile() && entry.name.endsWith('.jsonl')) yield file;
   }
+}
+
+function archiveShort(t) {
+  if (t.shortLog && t.done && t.segment>0 && t.segment<64)
+    (t.shortParts??=[])[t.segment-1]={log:t.shortLog,lastRequest:t.ts,end:t.done};
+  delete t.shortLog;
 }
 
 // Read only structural events and usage. Do not keep prompts, tool outputs or responses.
@@ -58,12 +65,15 @@ async function parse(file,account,since) {
       if (foreign && tid!==thread) continue;
       foreign=false;
       if (kind==='token_count') {
+        const at=count(Date.parse(entry.timestamp));
+        const target=id!=null && source===thread ? turns.get(id) : active;
+        if (target && at>=since) logShort(target,p,at,target.done,thread,target.event.turn_id);
         const size=count(p.info?.model_context_window ?? p.info?.modelContextWindow);
         if (active && (id==null || id===active.event.turn_id)) {
           if (size) active.window=size;
           active.used=total(p.info?.last_token_usage ?? p.info?.lastTokenUsage) ?? active.used;
-          const week=quota(p.rate_limits ?? p.rateLimits);
-          if (week) {active.week=week;active.weekAt=count(Date.parse(entry.timestamp));}
+          const week=quota(p.rate_limits ?? p.rateLimits,10080,at);
+          if (week) {active.week=week;active.weekAt=at;}
         }
         continue;
       }
@@ -76,6 +86,7 @@ async function parse(file,account,since) {
       if (kind==='task_complete' || kind==='turn_aborted') { active.done=ts; active.aborted=kind==='turn_aborted'; continue; }
       if (kind==='task_started' || kind==='turn_context') {
         if (kind==='task_started') {
+          archiveShort(active);
           if (active.done) active.resumedAt=ts;
           active.done=null;active.aborted=false;active.week=null;
           active.segment++;
@@ -99,8 +110,10 @@ async function parse(file,account,since) {
       const replay=active.requests.has(requestId);
       if (!replay) active.week=null;
       if (!replay && active.aborted && ts>=active.done) {
+        archiveShort(active);
         active.done=null;active.aborted=false;active.week=null;active.resumedAt=ts;active.segment++;
       }
+      if (!replay) beforeResponse(active,ts);
       if (replay) {
         const original=active.requests.get(requestId);
         if (tokens!==null) original.aggregate=tokens;
@@ -151,14 +164,24 @@ function storeTurns(dir,owner,turns,since,read) {
   return added;
 }
 
-function storeFile(dir,account,turns,stamp,since) {
+function storeFile(dir,account,turns,stamp,since,shortOnly) {
   const owner=ownerKey(account);
   return features(dir,(db,scope)=>{
-    const added=storeTurns(dir,owner,turns,since,responseReader(db,scope,owner));
+    let added={};
+    if (shortOnly) {
+      // Version 2.0 already imported this exact file. Do not replay its base events.
+      withDb(dir,meter=>{
+        meter.exec('BEGIN IMMEDIATE');
+        ensureShort(meter);
+        for (const t of turns) if (t.shortLog || t.shortParts)
+          restoreShort(meter,owner,t,measureRequests(t.requests.values(),t.done),since);
+        meter.exec('COMMIT');
+      });
+    } else added=storeTurns(dir,owner,turns,since,responseReader(db,scope,owner));
     const write=sampleWriter(db);
     const clear=db.prepare('DELETE FROM pending WHERE scope=?');
     db.exec('BEGIN IMMEDIATE');
-    for (const t of turns) {
+    if (!shortOnly) for (const t of turns) {
       const id=scope(t.event);
       for (const r of t.requests) write(id,owner,r,t.child);
       if (t.saved || t.child) {
@@ -186,12 +209,14 @@ async function recover(dir,account,{force=false}={}) {
       try {
         const stat=fs.statSync(file);
         if (stat.mtimeMs<since) continue;
-        const id=key(['tasks-v4',installation,ownerKey(account),file]);
+        const id=key(['tasks-v5',installation,ownerKey(account),file]);
         const prior=index.get(id);
         if (!force && prior && prior.modified===stat.mtimeMs && prior.size===stat.size) { result.unchanged++; continue; }
+        const legacy=!force && !prior && index.get(key(['tasks-v4',installation,ownerKey(account),file]));
+        const shortOnly=legacy && legacy.modified===stat.mtimeMs && legacy.size===stat.size;
         const turns=await parse(file,account,since);
         if (!turns) { result.skipped++; continue; }
-        const added=storeFile(dir,account,turns,[id,stat.size,stat.mtimeMs,days],since);
+        const added=storeFile(dir,account,turns,[id,stat.size,stat.mtimeMs,days],since,shortOnly);
         result.scanned++;
         for (const field of Object.keys(added)) result[field]+=added[field];
       } catch (e) {

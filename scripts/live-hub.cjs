@@ -19,12 +19,22 @@ function telemetry(msg) {
         ![used,capacity].every(n=>n===null || count(n)!==null)) throw Error();
     return {session,turn,tokens,used,capacity,ts,state,revision,started:started>=Date.now()-retention?started:null};
   });
-  return {left:msg.left,tasks:tasks.filter(r=>r.ts>=Date.now()-retention)};
+  let short;
+  if (msg.short!=null) {
+    const {left,reset}=msg.short;
+    if (Object.keys(msg.short).some(k=>k!=='left' && k!=='reset') ||
+        !Number.isFinite(left) || left<0 || left>100 ||
+        (reset!=null && (!count(reset) || !count(reset*1000)))) throw Error();
+    if (reset==null || reset>Date.now()/1000) short={left,reset:reset??null};
+  }
+  return {left:msg.left,short,tasks:tasks.filter(r=>r.ts>=Date.now()-retention)};
 }
 
 function attachLive(app,owner,authorized,validDevice,read,observe) {
   const { WebSocketServer,WebSocket }=require('ws');
   const sockets=new WebSocketServer({noServer:true,maxPayload:32768,perMessageDeflate:false});
+  // Advertise before the first client frame. Older hubs receive no short fields.
+  sockets.on('headers',headers=>headers.push('X-IKunUse-Short: 1'));
   const peers=new Map();
   let pending,refresh=false;
   function changed(ledger=true) {
@@ -35,7 +45,8 @@ function attachLive(app,owner,authorized,validDevice,read,observe) {
       if (!peers.size) return;
       try {
         const live=[...peers.values()].map(p=>({...p.device,...telemetry(p.frame)}));
-        const ledger=refresh ? read(live) : undefined;
+        const limit=2*1024*1024-Buffer.byteLength(JSON.stringify({owner,live,ledger:null}));
+        const ledger=refresh ? read(live,limit) : undefined;
         const json=JSON.stringify({owner,live,ledger});
         refresh=false;
         for (const p of peers.values()) {

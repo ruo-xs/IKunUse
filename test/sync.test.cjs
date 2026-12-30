@@ -52,12 +52,14 @@ for (const [name,endA,startB,endB,lifetimeA,lifetimeB,ratioA,ratioB,unitsA] of [
   ['同时结束',15,5,15,1040000,1040000,'0.961538','2.884615',1842105],
   ['完全无重叠',5,10,15,1010000,1040000,'0.990099','2.884615',1000000],
   ['同时结束但 A 的账户快照延迟',15,5,15,1030000,1040000,'0.970874','2.884615',1842105],
-]) test('双端真实钩子与同步账本：'+name,async t=>{
+]) for (const dual of [false,true]) test('双端真实钩子与同步账本：'+name+(dual?'（双额度）':''),async t=>{
   const {a,b}=await setup(t);
   const base=Date.now()-1200000,reset=Math.floor(base/1000)+86400;
   let clock=base;
   t.mock.method(Date,'now',()=>clock);
+  const shortReset=Math.floor(base/1000)+3600;
   const snapshot=(left,lifetime)=>({...account,lifetime,limits:{
+    primary:dual?{window_minutes:300,used_percent:20+(80-left)*2,resets_at:shortReset}:null,
     secondary:{windowDurationMins:10080,usedPercent:100-left,resetsAt:reset}
   }});
   function client(dir,session,lifetime,tokens,ratio) {
@@ -137,6 +139,15 @@ for (const [name,endA,startB,endB,lifetimeA,lifetimeB,ratioA,ratioB,unitsA] of [
   assert.deepEqual(report.weekly.totals,[{reset,drop:5000000,unassigned:0}]);
   assert.equal(report.weekly.shares[id('A')].units,unitsA);
   assert.equal(report.weekly.shares[id('B')].units,5000000-unitsA);
+  if (dual) {
+    // Round each interval in its own ledger. Scaling the rounded week is off by one.
+    const shortA=endB===10 ? 4545455 : endA===10 ? 4086957 : endA===5 ? 2000000 : 3684211;
+    assert.deepEqual(report.fiveHour.totals,[{reset:shortReset,drop:10000000,unassigned:0}]);
+    assert.equal(report.fiveHour.shares[id('A')].units,shortA);
+    assert.equal(report.fiveHour.shares[id('B')].units,10000000-shortA);
+    assert.equal(dashboard(a,account).rows[0].shortPending,undefined);
+    assert.equal(dashboard(b,account).rows[0].shortPending,undefined);
+  }
 });
 
 function complete(dir,s,tokens,end=Date.now()-5000) {

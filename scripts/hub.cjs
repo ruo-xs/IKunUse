@@ -8,8 +8,9 @@ const { execFileSync } = require('node:child_process');
 const { count, ensureHistory, key, ownerKey, withDb, retention } = require('../plugins/ikunuse/src/meter.cjs');
 const { config, batchSize, labelPattern, hex } = require('../plugins/ikunuse/src/sync.cjs');
 const { attachLive, validSignal } = require('./live-hub.cjs');
-const {validEvidence,createLedger,writer,lifecycle}=require('./ledger.cjs');
+const {validEvidence,validShortEntry,createLedger,writer,shortWriter,selectShorts,lifecycle}=require('./ledger.cjs');
 const { validWindow,allocate } = require('../plugins/ikunuse/src/weekly.cjs');
+const {allocateShort}=require('../plugins/ikunuse/src/short.cjs');
 
 function initialize(dir, account, host, port=8743) {
   return initOwner(dir,ownerKey(account),host,port);
@@ -60,7 +61,53 @@ function valid(payload,owner) {
       (count(r.lifetime) > 0 && r.lifetime >= r.tokens)));
 }
 
-function ingest(hub, {owner, device, rows, query, filter, signals=[], live}) {
+const bytes=value=>Buffer.byteLength(JSON.stringify(value));
+
+// Keep pending intervals and the existing weekly attribution ahead of optional detail.
+function views(result,visible,weekly,fiveHour,pending,limit){
+  const devices=result.devices;
+  result.devices=[];
+  result.weekly={shares:{},pending,totals:[]};
+  result.fiveHour={shares:{},pending,totals:[]};
+  let remaining=limit-bytes(result)-64; // Three possible truncation flags.
+  function take(n){
+    if (remaining<n) return false;
+    remaining-=n;
+    return true;
+  }
+  const required=new Set(result.history.map(r=>r.device));
+  for (const d of devices) if (required.has(d.id)) take(bytes(d)+1);
+  function select(source,out,isWeek){
+    const totals=new Map(source.totals.map(p=>[p.reset,p]));
+    const used=new Set(),segments=[];
+    for (const r of visible){
+      const id=r.session+r.turn,s=source.shares[id];
+      if (!s) continue;
+      const parts=isWeek && s.segments;
+      if (isWeek) {
+        s.revision=r.revision;
+        if (parts) delete s.segments;
+      }
+      const resets=(isWeek?[s.reset]:s.periods.map(p=>p.reset)).filter(n=>!used.has(n));
+      const size=bytes(s)+bytes(id)+2+resets.reduce((n,k)=>n+bytes(totals.get(k))+1,0);
+      if (!take(size)) {out.truncated=true;continue;}
+      out.shares[id]=s;
+      if (parts) segments.push([s,parts]);
+      for (const reset of resets) used.add(reset);
+    }
+    out.totals=source.totals.filter(p=>used.has(p.reset));
+    for (const [s,parts] of segments){
+      if (take(bytes(parts)+12)) s.segments=parts;
+      else out.truncated=true;
+    }
+  }
+  select(weekly,result.weekly,true);
+  result.devices=devices.filter(d=>required.has(d.id) || take(bytes(d)+1));
+  if (result.devices.length<devices.length) result.truncated=result.fiveHour.truncated=true;
+  select(fiveHour,result.fiveHour,false);
+}
+
+function ingest(hub, {owner, device, rows, query, filter, signals=[], shorts=[], live},limit=1024*1024) {
   return withDb(hub, db => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -74,7 +121,7 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], live}) {
       if (device) db.prepare('INSERT OR REPLACE INTO devices VALUES(?,?,?,?)').run(owner,device.id,device.name,Date.now());
       const now=Date.now();
       createLedger(db,now);
-      const save=writer(db,owner,now), state=lifecycle(db,owner,now);
+      const save=rows.length && writer(db,owner,now), state=lifecycle(db,owner,now);
       const statuses=rows.map(r=>{
         if (r.ts<now-retention) return 'expired';
         if (r.ts>now+300000 || r.until>now+300000 || r.evidence?.correction?.closedAt>now+300000) return 'future';
@@ -88,8 +135,13 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], live}) {
         state.record(device.id,r);
         return 'ok';
       });
+      const saveShort=shorts.length && shortWriter(db,owner,device.id,now);
+      const shortStatuses=shorts.map(s=>validShortEntry(s)?saveShort(s):'invalid');
       const result={owner,statuses,weeklyVersion:1,evidenceVersion:2,acknowledged,
-        digest:key([rows,signals])};
+        digest:key([rows,signals]),shortVersion:1,shortStatuses};
+      // A malformed, deeply nested extension must not roll back verified base rows.
+      try {result.shortDigest=key([shorts]);}
+      catch (e) {if (!(e instanceof RangeError)) throw e;}
       if (live) for(const peer of live) peer.tasks=peer.tasks.filter(r=>state.visible(peer.id,r));
       if (query) {
         // Recompute from all retained turns, independently of display pagination and arrival order.
@@ -113,25 +165,17 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], live}) {
         result.history = db.prepare('SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed,o.device,o.shared ' +
           'FROM history h JOIN origins o USING(owner,session,turn) WHERE h.owner=? AND (? IS NULL OR o.device=?) ' +
           'ORDER BY h.ts DESC,h.session,h.turn LIMIT 100').all(owner,filter ? ids[0].id : null,filter ? ids[0].id : null);
-        const {shares,totals}=allocate(turns);
         const revisions=new Map(turns.map(r=>[r.session+r.turn,r.revision]));
         for (const r of result.history) r.revision=revisions.get(r.session+r.turn);
-        // Bound the response only after attribution across the entire ledger.
-        let segmentBudget=12000;
         const visible=device ? result.history : turns.slice(0,2048);
-        const selected={},resets=new Set();
-        for (const r of visible) {
-          const id=r.session+r.turn;
-          if (!shares[id]) continue;
-          selected[id]=shares[id];
-          shares[id].revision=r.revision;
-          if (shares[id].segments) {
-            segmentBudget-=shares[id].segments.length;
-            if (segmentBudget<0) delete shares[id].segments;
-          }
-          resets.add(shares[id].reset);
+        const shortTurns=selectShorts(db,owner,turns,now);
+        const weekly=allocate(turns);
+        for (const r of turns) {
+          const share=weekly.shares[r.session+r.turn];
+          if (share) Object.assign(share,{opening:r.weekly.opening,closing:r.weekly.closing});
         }
-        result.weekly={shares:selected,pending:state.pending(),totals:totals.filter(p=>resets.has(p.reset))};
+        views(result,visible,weekly,allocateShort(shortTurns),state.pending(),limit);
+        if (!device && shortTurns.slice(visible.length).some(r=>r.short)) result.fiveHour.truncated=true;
       }
       db.exec('COMMIT');
       return result;
@@ -167,13 +211,19 @@ function server(dir) {
       }
       const payload = JSON.parse(Buffer.concat(chunks).toString());
       if (!valid(payload,cfg.owner)) return end(400);
+      if (payload.shorts!==undefined && (payload.evidenceVersion!==2 ||
+          (payload.shortVersion!==undefined && payload.shortVersion!==1) ||
+          !Array.isArray(payload.shorts) || payload.shorts.length>batchSize)) {
+        if (!payload.rows.length && !payload.signals?.length) return end(400);
+        delete payload.shorts;
+      }
       end(200,ingest(hub,{...payload,live:undefined}));
-      if (payload.rows.length || payload.signals?.length) live.changed();
+      if (payload.rows.length || payload.signals?.length || payload.shorts?.length) live.changed();
     } catch { end(400); }
   });
   app.maxConnections=128;
   const live=attachLive(app,cfg.owner,authorized,validDevice,
-    peers=>ingest(hub,{owner:cfg.owner,rows:[],query:true,filter:'',live:peers}),
+    (peers,limit)=>ingest(hub,{owner:cfg.owner,rows:[],query:true,filter:'',live:peers},limit),
     (device,signals)=>ingest(hub,{owner:cfg.owner,device,rows:[],signals,query:false}));
   return {app,host:cfg.host,port:cfg.port};
 }

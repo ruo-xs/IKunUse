@@ -1,7 +1,8 @@
 'use strict';
 const {retention,count,key}=require('../plugins/ikunuse/src/meter.cjs');
-const {validCorrection}=require('../plugins/ikunuse/src/sync.cjs');
+const {validCorrection,hex}=require('../plugins/ikunuse/src/sync.cjs');
 const {validWindow}=require('../plugins/ikunuse/src/weekly.cjs');
+const {validShort}=require('../plugins/ikunuse/src/short.cjs');
 
 const only=(v,names)=>Object.keys(v).every(k=>names.includes(k));
 function validEvidence(r){
@@ -15,13 +16,100 @@ function validEvidence(r){
   return e.correction==null || validCorrection(r,e.correction);
 }
 
+function validShortEntry(r){
+  return !!r && only(r,['session','turn','tokens','revision','shortRevision','short']) &&
+    [r.session,r.turn].every(id=>typeof id==='string' && hex.test(id)) &&
+    count(r.tokens)>0 && count(r.revision)!=null && count(r.shortRevision)>0 &&
+    (r.short===null || validShort(r.short,r));
+}
+
 function createLedger(db,now){
   // Keep the original columns intact for 1.x installations and in-place upgrades.
   db.exec('CREATE TABLE IF NOT EXISTS reports (owner TEXT,session TEXT,turn TEXT,device TEXT,version INTEGER,data TEXT,'+
     'PRIMARY KEY(owner,session,turn,device,version), FOREIGN KEY(owner,session,turn) REFERENCES history(owner,session,turn) ON DELETE CASCADE);'+
+    'CREATE TABLE IF NOT EXISTS short_reports (owner TEXT,session TEXT,turn TEXT,device TEXT,revision INTEGER,tokens INTEGER,shortRevision INTEGER,data TEXT,'+
+    'PRIMARY KEY(owner,session,turn,device), FOREIGN KEY(owner,session,turn) REFERENCES history(owner,session,turn) ON DELETE CASCADE);'+
     'CREATE TABLE IF NOT EXISTS activity (owner TEXT,session TEXT,turn TEXT,device TEXT,revision INTEGER,ts INTEGER,started INTEGER,phase INTEGER,'+
     'PRIMARY KEY(owner,session,turn,device))');
   db.prepare('DELETE FROM activity WHERE ts<?').run(now-retention);
+}
+
+// Compare evidence, never the unrelated revision counters of two mirrors.
+function shortRank(short){
+  if (!short) return [-1];
+  let covered=0,tokens=0,exact=0,points=0,source=0,snapshots=0;
+  for (const run of short.runs){
+    snapshots+=Number(!!run.opening)+Number(!!run.closing);
+    for (const w of run.windows){
+      const span=w.end-w.start;
+      covered+=span;
+      tokens+=w.tokens;
+      if (!w.average) exact+=span;
+      points+=w.progress.length;
+      source+=w.source==='live'?span:w.source==='log'?-span:0;
+    }
+  }
+  return [covered,tokens,exact,points,source,snapshots,key([short])];
+}
+function betterShort(a,b){
+  for (let i=0;i<a.length;i++) if (a[i]!==b[i]) return a[i]>b[i];
+  return false;
+}
+
+function shortWriter(db,owner,device,now){
+  const where=' WHERE owner=? AND session=? AND turn=? AND device=?';
+  const report=db.prepare('SELECT r.data,a.revision,a.phase FROM reports r JOIN activity a USING(owner,session,turn,device)'+where+' AND r.version=2');
+  const prior=db.prepare('SELECT revision,tokens,shortRevision,data FROM short_reports'+where);
+  const put=db.prepare('INSERT OR REPLACE INTO short_reports VALUES(?,?,?,?,?,?,?,?)');
+  return ({session,turn,revision,tokens,shortRevision,short})=>{
+    const k=[owner,session,turn,device],accepted=report.get(...k);
+    const base=accepted && JSON.parse(accepted.data);
+    if (short?.runs.at(-1).end>now+300000) return 'future';
+    if (short?.runs[0].start<now-retention) return 'expired';
+    if (!base || accepted.phase!==SETTLED || accepted.revision!==revision ||
+        base.revision!==revision || base.tokens!==tokens || base.state==='partial' ||
+        !base.from || !base.until || (short && !validShort(short,base))) return 'unmatched';
+    if (base.from<now-retention) return 'expired';
+    if (base.until>now+300000 || base.ts>now+300000) return 'future';
+    const old=prior.get(...k);
+    if (old?.revision===revision && old.tokens===tokens){
+      if (old.shortRevision>shortRevision) return 'stale';
+      if (old.shortRevision===shortRevision){
+        const prev=JSON.parse(old.data);
+        if (key([prev])===key([short])) return 'ok';
+        if (!betterShort(shortRank(short),shortRank(prev))) return 'stale';
+      }
+    }
+    // A null correction keeps its revision, so an older replay cannot resurrect it.
+    put.run(...k,revision,tokens,shortRevision,short?JSON.stringify(short):null);
+    return 'ok';
+  };
+}
+
+function selectShorts(db,owner,turns,now){
+  const candidates=db.prepare(`SELECT s.session,s.turn,s.revision,s.data,r.data AS base,
+      json_extract(first.data,'$.revision') AS originRevision
+    FROM short_reports s JOIN reports r USING(owner,session,turn,device)
+    JOIN activity a USING(owner,session,turn,device) JOIN history h USING(owner,session,turn)
+    JOIN origins o USING(owner,session,turn)
+    LEFT JOIN reports first ON first.owner=s.owner AND first.session=s.session AND first.turn=s.turn
+      AND first.device=o.device AND first.version=2
+    WHERE s.owner=? AND r.version=2 AND s.data IS NOT NULL AND a.phase=2
+      AND a.revision=s.revision AND h.tokens=s.tokens`);
+  const winners=new Map();
+  // Stream mirror evidence instead of materializing every mirror's progress.
+  for (const c of candidates.iterate(owner)){
+    const base=JSON.parse(c.base),short=JSON.parse(c.data);
+    if (base.revision!==c.revision || !base.from || base.from<now-retention || !base.until ||
+        base.until>now+300000 || base.ts>now+300000 ||
+        base.state==='partial' || !validShort(short,base)) continue;
+    const id=c.session+c.turn,rank=shortRank(short),prev=winners.get(id);
+    if (!prev || betterShort(rank,prev.rank)) winners.set(id,{short,rank,revision:c.originRevision??0});
+  }
+  return turns.map(r=>{
+    const winner=winners.get(r.session+r.turn);
+    return winner?{...r,short:winner.short,revision:winner.revision}:r;
+  });
 }
 
 // The first reporter gets device credit. Rank token evidence and compatible
@@ -158,4 +246,4 @@ function lifecycle(db,owner,now){
   }
   return {record,pending,visible};
 }
-module.exports={validEvidence,createLedger,writer,lifecycle};
+module.exports={validEvidence,validShortEntry,createLedger,writer,shortWriter,selectShorts,lifecycle};

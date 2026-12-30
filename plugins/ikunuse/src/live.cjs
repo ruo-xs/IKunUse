@@ -1,8 +1,15 @@
 'use strict';
 const { ownerKey,percent,issue,retention }=require('./meter.cjs');
-const { pairing,device,sync }=require('./sync.cjs');
+const { pairing,device,sync,supportsShort }=require('./sync.cjs');
 
-function frame(owner,client,view) {
+function currentShort(value) {
+  const {left,reset}=value||{};
+  if (Number.isFinite(left) && left>=0 && left<=100 &&
+      (reset==null || (Number.isSafeInteger(reset) && Number.isSafeInteger(reset*1000) && reset>Date.now()/1000)))
+    return {left,reset:reset??null};
+}
+
+function frame(owner,client,view,shortEnabled=true) {
   const now=Date.now();
   const rows=view.rows.filter(r=>{
     const ts=r.updated??r.ts;
@@ -17,7 +24,8 @@ function frame(owner,client,view) {
       used:r.used??null,capacity:r.capacity??null};
   });
   const left=view.week?.reset<=now/1000 ? null : view.week?.left??null;
-  return JSON.stringify({owner,device:client,left,tasks});
+  const short=shortEnabled?currentShort(view.short):undefined;
+  return JSON.stringify({owner,device:client,left,tasks,short});
 }
 
 // A revision is local to a device. An authoritative counter can decrease.
@@ -31,6 +39,8 @@ function overview(local,ledger,live,account,waiting=new Map()) {
   const running=new Set();
   const upgraded=ledger.evidenceVersion===2;
   const weekly=ledger.weekly && {...ledger.weekly,local,pending:[...(ledger.weekly.pending||[])]};
+  const shortEnabled=supportsShort(ledger);
+  const fiveHour=shortEnabled && ledger.fiveHour && {...ledger.fiveHour,local,pending:ledger.fiveHour.pending||[]};
   const recorded=new Map(ledger.history.map(r=>[r.session+r.turn,r]));
   if (upgraded) waiting.clear();
   const known=new Map(ledger.devices.map(d=>[d.id,d]));
@@ -46,7 +56,7 @@ function overview(local,ledger,live,account,waiting=new Map()) {
       const key=r.session+r.turn;
       const old=rows.get(key);
       const open=r.state==='active';
-      const share=weekly?.shares[key];
+      const share=weekly?.shares[key]??fiveHour?.shares?.[key];
       const own=share?.device===d.id ? share : null;
       if (open && ((old && order(r,old)<=0) || (own && order(r,own)<=0))) continue;
       // Only legacy hubs need this fallback. A missing display row is not a missing receipt.
@@ -65,7 +75,7 @@ function overview(local,ledger,live,account,waiting=new Map()) {
         Object.assign(old,{state:r.state,started:r.started,used:r.used,capacity:r.capacity});
       }
     }
-    return {...d,local:d.id===local,online:!!peer,left:peer?.left,active,
+    return {...d,local:d.id===local,online:!!peer,left:peer?.left,short:currentShort(peer?.short),active,
       rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
   });
   // A lost connection has no known end time. Preserve it until upload or expiry.
@@ -74,13 +84,14 @@ function overview(local,ledger,live,account,waiting=new Map()) {
     if (r.ts<Date.now()-retention || (saved && (saved.device!==r.device || order(r,saved)<=0))) waiting.delete(id);
     else weekly.pending.push([r.start,r.end]);
   }
-  return {status:'online',online:live.length,active:running.size,devices,weekly,upgradeRequired:!upgraded};
+  return {status:'online',online:live.length,active:running.size,devices,weekly,upgradeRequired:!upgraded,
+    fiveHour:fiveHour||undefined,shortUpgradeRequired:!shortEnabled};
 }
 
 // The dashboard calls update every two seconds, including when no tokens changed.
 function createLive(dir,emit) {
   const waiting=new Map();
-  let socket,identity,ledger,lastFrame,retry=0,delay=2000,lastSeen=0,flushAt=0,flushing=false;
+  let socket,identity,ledger,lastFrame,retry=0,delay=2000,lastSeen=0,flushAt=0;
   let account,client,latest,sent=0;
   function reset(temporary=false) {
     const old=socket;
@@ -114,6 +125,7 @@ function createLive(dir,emit) {
         });
         emit({status:'connecting'});
         lastSeen=Date.now();
+        ws.on('upgrade',res=>{ws.shortEnabled=res.headers['x-ikunuse-short']==='1';});
         ws.on('open',()=>{if (socket===ws) update(account,latest);});
         ws.on('ping',()=>{if(socket===ws) lastSeen=Date.now();});
         ws.on('message',data=>{
@@ -143,20 +155,25 @@ function createLive(dir,emit) {
       }
       if (Date.now()-lastSeen>35000) {socket.terminate();return;}
       if (socket.readyState!==1) return;
-      const packet=frame(cfg.owner,client,view);
+      const short=ledger?supportsShort(ledger):socket.shortEnabled===true;
+      const packet=frame(cfg.owner,client,view,short);
       if (packet!==lastFrame && Date.now()-sent>=300) {
         socket.send(packet);
         sent=Date.now();
         lastFrame=packet;
         flushAt=0;
       }
-      if (ledger && !flushing && Date.now()>=flushAt) {
-        flushing=true;
+      if (ledger && !socket.flushing && Date.now()>=flushAt) {
+        const ws=socket;
+        ws.flushing=true;
         flushAt=Date.now()+15000;
         sync(dir,account,{cfg,background:true,weekly:ledger.weeklyVersion===1,
-          evidence:ledger.evidenceVersion===2}).then(result=>{
-          if (result.more && !result.future) flushAt=0;
-        }).catch(()=>{flushAt=Date.now()+4000;}).finally(()=>{flushing=false;});
+          evidence:ledger.evidenceVersion===2,short:short && !ws.httpLegacy}).then(result=>{
+          if (socket!==ws) return;
+          // A stale socket capability must not make a rolled-back HTTPS hub retry forever.
+          if (result.statuses) ws.httpLegacy=!supportsShort(result);
+          if (result.more && !result.future && !result.shortRetry) flushAt=0;
+        }).catch(()=>{if (socket===ws) flushAt=Date.now()+4000;}).finally(()=>{ws.flushing=false;});
       }
     } catch(e) {
       issue(dir,'live',e);

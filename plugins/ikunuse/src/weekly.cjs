@@ -47,10 +47,36 @@ function legacyWindow(w) {
 }
 
 function progressReader(db) {
-  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").get())
-    // Reserve each segment's endpoint and one extra row to detect overflow.
-    return db.prepare(`SELECT ts, CASE WHEN count(*)=count(tokens) THEN total(tokens) END tokens
-      FROM attempts WHERE turn=? GROUP BY ts ORDER BY ts LIMIT ${maxPoints+maxParts+1}`);
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").get()) return;
+  const limit=maxPoints+maxParts+1;
+  const grouped=source=>({source,read:db.prepare(`SELECT ts, CASE WHEN count(*)=count(tokens) THEN total(tokens) END tokens
+    FROM ${source} WHERE turn=? GROUP BY ts ORDER BY ts LIMIT ${limit}`)});
+  const original=grouped('attempts');
+  let adjusted;
+  return {all(scope,parts) {
+    const args=[scope];
+    let query=original;
+    if (parts?.some(p=>p.shortSamples?.late)) {
+      const times=Object.assign({},...parts.map(p=>p.shortSamples?.late));
+      adjusted??=grouped(`(SELECT a.turn,a.tokens,coalesce(json_extract(j.value,'$[0]'),a.ts) AS ts
+        FROM attempts a LEFT JOIN json_each(?) j ON j.key=a.request AND a.tokens=json_extract(j.value,'$[1]'))`);
+      query=adjusted;
+      args.unshift(JSON.stringify(times));
+    }
+    const rows=query.read.all(...args);
+    // Short windows still need the first and last omitted response in each segment.
+    if (parts && rows.length===limit) {
+      query.bounds??=db.prepare(`SELECT min(ts) first,max(ts) last FROM ${query.source} WHERE turn=? AND ts>? AND ts<=?`);
+      for (const end of [...parts.map(p=>p.updated),Number.MAX_SAFE_INTEGER]) {
+        const after=rows.at(-1).ts;
+        if (end<=after) continue;
+        const {first,last}=query.bounds.get(...args,after,end);
+        if (first!=null) rows.push({ts:first,tokens:null});
+        if (last!==first) rows.push({ts:last,tokens:null});
+      }
+    }
+    return rows;
+  }};
 }
 
 // Only interpolate within a running segment. Missing requests force a marked average.
@@ -231,4 +257,5 @@ function allocate(rows) {
   }
   return {shares,totals};
 }
-module.exports={progressReader,windowFor,validWindow,legacyWindow,allocate};
+module.exports={progressReader,windowFor,validWindow,legacyWindow,allocate,
+  validPart,consumed,maxPoints,maxParts};

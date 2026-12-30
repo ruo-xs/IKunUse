@@ -255,8 +255,9 @@ function readLines(path, trace, headerOnly) {
 async function transcript(event, trace, headerOnly=false) {
   const path = event.transcript_path;
   if (typeof path !== 'string' || !isAbsolute(path)) return {};
+  const { logShort, beforeResponse } = require('./short-samples.cjs');
   const result = {};
-  const requests=[];
+  const requests=[],responses=new Set();
   let active, primary = false, foreign = false, segment=0, closedAt;
   const thread = event.thread_id || event.session_id;
   for (const line of readLines(path,trace,headerOnly)) {
@@ -302,8 +303,10 @@ async function transcript(event, trace, headerOnly=false) {
     if (started) {
       segment++;
       result.startedAt??=count(Date.parse(entry.timestamp));
+      if (segment>1) result.resumedAt=count(Date.parse(entry.timestamp));
       closedAt=null;
       result.limits=result.limitsAt=null;
+      delete result.shortLog;
     }
 
     const info = snapshot ? p.info : p;
@@ -339,6 +342,8 @@ async function transcript(event, trace, headerOnly=false) {
       const row={model:p.model,id:p.response_id ?? p.responseId,usage:p.usage,ts:Date.parse(entry.timestamp),
         effort:p.effort ?? trace?.effort,window:size || result.contextWindow,segment,
         aggregate:total(p.turn_token_usage ?? p.turnTokenUsage),thread:total(p.thread_token_usage ?? p.threadTokenUsage)};
+      if (!row.id || !responses.has(row.id)) beforeResponse(result,row.ts);
+      if (row.id) responses.add(row.id);
       requests.push(row);
       trace?.requests.push(row);
     }
@@ -348,6 +353,8 @@ async function transcript(event, trace, headerOnly=false) {
       if (p.rate_limits || p.rateLimits) {
         result.limits = p.rate_limits ?? p.rateLimits;
         result.limitsAt=count(Date.parse(entry.timestamp));
+        if (result.userId && result.accountId)
+          logShort(result,p,result.limitsAt,closedAt,thread,event.turn_id);
       }
     }
   }

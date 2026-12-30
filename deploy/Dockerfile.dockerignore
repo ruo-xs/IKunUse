@@ -5,6 +5,7 @@
 !plugins/ikunuse/src/identity.cjs
 !plugins/ikunuse/src/sync.cjs
 !plugins/ikunuse/src/weekly.cjs
+!plugins/ikunuse/src/short.cjs
 !scripts/cloud.cjs
 !scripts/hub.cjs
 !scripts/ledger.cjs

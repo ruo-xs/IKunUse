@@ -6,16 +6,7 @@ const { withDb, defaultDir, cutoff, issue, key, count, total, ownerKey, turnKey,
   ensureAttempts, ensureLocalHistory, mergeTurn, readSaved } = require('./meter.cjs');
 const { verified } = require('./report.cjs');
 const { readAccount } = require('./account.cjs');
-
-function quota(limits, minutes = 10080) {
-  for (const w of [limits?.primary, limits?.secondary]) {
-    if ((w?.windowDurationMins ?? w?.window_minutes) !== minutes) continue;
-    const used = w.usedPercent ?? w.used_percent;
-    if (Number.isFinite(used) && used >= 0 && used <= 100)
-      return { left: Number((100-used).toFixed(6)), reset: count(w.resetsAt ?? w.resets_at) };
-  }
-  return null;
-}
+const { quota, liveShort, addSample, ensureShort, updateShort, settleShort, enrichShort, alignShort } = require('./short-samples.cjs');
 
 function tasks(db, since) {
   ensureAttempts(db);
@@ -29,6 +20,7 @@ function tasks(db, since) {
     CREATE TABLE IF NOT EXISTS task_meta (
       scope TEXT PRIMARY KEY REFERENCES tasks(scope) ON DELETE CASCADE, revision INTEGER, data TEXT);
     CREATE TABLE IF NOT EXISTS closing (scope TEXT PRIMARY KEY, id TEXT, entered INTEGER);`);
+  ensureShort(db);
   // A newly completed response can change progress without changing the turn total.
   for (const table of ['tasks','attempts']) for (const action of ['INSERT','UPDATE']) {
     db.exec(`CREATE TRIGGER IF NOT EXISTS bump_${table}_${action} AFTER ${action} ON ${table} BEGIN
@@ -70,6 +62,7 @@ function enrichTask(db,row,stored) {
   row.ended=meta.ended??row.updated;
   for (const name of ['openFrom','closeFrom','source']) if (meta[name]!=null) row[name]=meta[name];
   if (meta.parts?.length) row.parts=[...meta.parts,segment(row,meta)];
+  enrichShort(db,row,stored?.short);
   return row;
 }
 
@@ -86,8 +79,10 @@ async function sample(dir,scope,read=readAccount,id) {
   let account;
   try { account=await read(); }
   catch (e) { issue(dir,'quota-start',e); }
-  const owner=ownerKey(account), w=quota(account?.limits);
   const sampled=account?.limitsAt??Date.now();
+  const owner=ownerKey(account), w=quota(account?.limits,10080,sampled);
+  const openFrom=account?.queryStarted??from;
+  const point=owner && liveShort(account,openFrom,sampled);
   const matched=withDb(dir,db=>{
     db.exec('BEGIN IMMEDIATE');
     const meta=metaFor(db,scope);
@@ -98,18 +93,43 @@ async function sample(dir,scope,read=readAccount,id) {
     const valid=owner && !account.mismatch && (!row.owner || row.owner===owner);
     const started=meta.segmentAt??row.started;
     // attempts is written before track(). Check it under the same write lock.
-    if (valid && w && sampled>=started && !row.sampled && !(row.tokens>(meta.base??0)) &&
+    if (valid && sampled>=started && !(row.tokens>(meta.base??0)) &&
         !db.prepare('SELECT 1 FROM attempts WHERE turn=? AND ts>=? LIMIT 1').get(scope,started)) {
-      db.prepare('UPDATE tasks SET startOwner=?,startLeft=?,startReset=?,sampled=? WHERE scope=?')
-        .run(owner,w.left,w.reset,sampled,scope);
-      const openFrom=account.queryStarted??from;
-      if (openFrom<=sampled) meta.openFrom=openFrom;
+      if (w && !row.sampled) {
+        db.prepare('UPDATE tasks SET startOwner=?,startLeft=?,startReset=?,sampled=? WHERE scope=?')
+          .run(owner,w.left,w.reset,sampled,scope);
+        if (openFrom<=sampled) meta.openFrom=openFrom;
+      }
+      if (point && point.from>=started && !db.prepare('SELECT 1 FROM closing WHERE scope=?').get(scope))
+        updateShort(db,row,meta,owner,p=>{p.opening??=point});
     }
     saveMeta(db,scope,meta);
     db.exec('COMMIT');
     return valid && row.owner===owner;
   });
   if (matched) return account;
+}
+
+// Called once per completed account query, never by a repaint of the cached view.
+function observeShort(dir,account) {
+  const owner=ownerKey(account);
+  if (!owner) return;
+  const point=liveShort(account,account.queryStarted,account.limitsAt);
+  if (!point?.reset) return;
+  withDb(dir,db=>{
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_meta'").get()) return;
+    db.exec('BEGIN IMMEDIATE');
+    ensureShort(db);
+    const rows=db.prepare(`SELECT t.scope,t.owner,t.started,m.data FROM tasks t JOIN task_meta m USING(scope)
+      WHERE t.owner=? AND t.state='active' AND NOT EXISTS (SELECT 1 FROM closing c WHERE c.scope=t.scope)`)
+      .all(owner);
+    for (const row of rows) {
+      const meta=JSON.parse(row.data);
+      if (point.from>=(meta.segmentAt??row.started))
+        updateShort(db,row,meta,owner,p=>addSample(p,{...point}));
+    }
+    db.exec('COMMIT');
+  });
 }
 
 // The account read is asynchronous. Claim the first Stop before starting it so
@@ -132,14 +152,14 @@ function beginPart(old,meta,now) {
 }
 
 function closingSample(record,account,now,started) {
-  const quotaNow=quota(account.limits);
+  const quotaNow=quota(account.limits,10080,account.limitsAt??now);
   if (quotaNow) {
     const ended=account.limitsAt??now;
     const from=account.queryStarted??record.queryStarted;
     return {...quotaNow,ended,source:'live',closeFrom:from<=ended?from:undefined};
   }
   // Keep old snapshots for diagnostics, but never upgrade them to a fresh endpoint.
-  const week=quota(record.limits);
+  const week=quota(record.limits,10080,record.limitsAt);
   if (week && record.lastRequest && record.limitsAt>=Math.max(started,record.lastRequest) && record.limitsAt<=now)
     return {...week,ended:record.limitsAt,source:'log'};
   return {};
@@ -180,7 +200,7 @@ function saveTurn(db,row,meta,meter,at,fresh,lifetime) {
   return {saved,changes};
 }
 
-function track(dir,event,record,account,launch,claim) {
+function track(dir,event,record,account,launch,claim,requests) {
   if (event.agent_id || (event.thread_id && event.thread_id!==event.session_id) || record.child ||
       record.mismatch || record.identityConflict || (record.provider && record.provider!=='openai')) return;
   const scope=turnKey(event), now=Date.now();
@@ -263,6 +283,13 @@ function track(dir,event,record,account,launch,claim) {
         !meta.sampling && (resume || !old.sampled) && !(old.tokens>(meta.base??0))) {
       meta.sampling=launchId=randomUUID();
     }
+    const point=fresh && liveShort(account,account.queryStarted??record.queryStarted,account.limitsAt??now);
+    const corrected=ok && !fresh && saved && tokens!==old.tokens;
+    const log=(fresh || (post && (resume || old.state==='active'))) && record.shortLog;
+    if (owner && (!old.owner || fresh || log || corrected))
+      settleShort(db,{...old,owner},meta,owner,{log,point,lastRequest:record.lastRequest,since,end:fresh?now:null,corrected});
+    if (fresh || corrected || (post && !resume && ['done','interrupted'].includes(old.state)))
+      alignShort(db,{...old,owner},meta,requests);
     saveMeta(db,scope,meta);
     db.exec('COMMIT');
     return saved;
@@ -271,14 +298,33 @@ function track(dir,event,record,account,launch,claim) {
   return result;
 }
 
+function restoreShort(db,owner,t,meter,since,corrected=false) {
+  if (t.child) return;
+  const scope=turnKey(t.event),readings=t.shortLog || t.shortParts || corrected;
+  if (!readings && !db.prepare('SELECT 1 FROM task_short WHERE scope=?').get(scope)) return;
+  const row=db.prepare('SELECT * FROM tasks WHERE scope=? AND owner=?').get(scope,owner);
+  if (!row || row.tokens!==meter.tokens) return;
+  const meta=metaFor(db,row.scope);
+  const end=['done','interrupted'].includes(row.state) ? row.updated : null;
+  const aligned=t.segment===(meta.parts?.length??0)+1;
+  if (readings) settleShort(db,row,meta,owner,{log:t.shortLog,lastRequest:meter.lastRequest,since,end,corrected,
+    previous:aligned?t.shortParts:null,ambiguous:t.segment>1 && !aligned});
+  if (end && aligned) alignShort(db,row,meta,t.requests?.values());
+}
+
 function restoreTasks(db,since) {
   tasks(db,since);
   const find=db.prepare('SELECT * FROM tasks WHERE scope=?');
+  // Replaying an unchanged base row would fire the revision trigger for a short-only log append.
   const insert=db.prepare(`INSERT INTO tasks(scope,session,turn,owner,started,updated,state,tokens,used,capacity,endLeft,endReset)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET
     owner=excluded.owner,used=coalesce(excluded.used,tasks.used),capacity=coalesce(excluded.capacity,tasks.capacity),
     tokens=coalesce(excluded.tokens,tasks.tokens),endLeft=excluded.endLeft,endReset=excluded.endReset,
-    updated=excluded.updated,state=excluded.state,started=coalesce(tasks.started,excluded.started)`);
+    updated=excluded.updated,state=excluded.state,started=coalesce(tasks.started,excluded.started)
+    WHERE (tasks.owner,tasks.updated,tasks.state,tasks.started,tasks.used,tasks.capacity,tasks.tokens,tasks.endLeft,tasks.endReset)
+    IS NOT (excluded.owner,excluded.updated,excluded.state,coalesce(tasks.started,excluded.started),
+      coalesce(excluded.used,tasks.used),coalesce(excluded.capacity,tasks.capacity),coalesce(excluded.tokens,tasks.tokens),
+      excluded.endLeft,excluded.endReset)`);
   return (owner,t,ts,meter,state)=>{
     const scope=turnKey(t.event), old=find.get(scope);
     if (old?.owner && old.owner!==owner) return 0;
@@ -317,6 +363,7 @@ function restoreTasks(db,since) {
       }
     }
     if (old || find.get(scope)) saveMeta(db,scope,meta);
+    restoreShort(db,owner,t,meter,since,changes && old && tokens!==old.tokens && !resume);
     return changes;
   };
 }
@@ -330,4 +377,4 @@ async function background() {
   if (cfg) await sync(dir,account,{background:true,cfg});
 }
 if (require.main===module) background().catch(e=>issue(defaultDir(),'quota-start',e));
-module.exports={quota,tasks,track,claimStop,launchSample,sample,restoreTasks,enrichTask};
+module.exports={quota,tasks,track,claimStop,launchSample,sample,restoreTasks,restoreShort,enrichTask,observeShort};

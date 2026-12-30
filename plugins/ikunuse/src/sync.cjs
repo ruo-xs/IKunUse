@@ -6,11 +6,14 @@ const { randomUUID } = require('node:crypto');
 const { isIPv4 } = require('node:net');
 const { withDb, ensureHistory, ownerKey, key, retention, cutoff, count } = require('./meter.cjs');
 const { progressReader,windowFor,legacyWindow } = require('./weekly.cjs');
+const { shortFor,compactShort } = require('./short.cjs');
 
 const batchSize = 100;
 const labelPattern = /^[\p{L}\p{N} _-]{1,32}$/u;
 const hex = /^[0-9a-f]{64}$/;
 const clientPath = dir => join(dir, 'sync.json');
+const targetKey = cfg => key([cfg.owner,cfg.ca,cfg.host,cfg.port]);
+const supportsShort = result => result.evidenceVersion===2 && result.shortVersion===1;
 
 // The singleton belongs to this installation, independent of any signed-in user.
 // Concurrent first launches agree on the UUID through the unique primary key.
@@ -52,18 +55,42 @@ function validCorrection(r,c) {
     Math.abs(c.closedAt-r.ts)<=retention;
 }
 
+// A separate key keeps a 2.0 client reading its original protocol number.
+function remember(db,target,version,short) {
+  const set=db.prepare('INSERT OR REPLACE INTO protocols VALUES(?,?)');
+  set.run(target,version);
+  set.run('short:'+target,Number(short));
+}
+
+function hasShort(row) {
+  // Only a later revision can withdraw a previously recorded sample.
+  return count(row.shortRevision)>0 && (row.shortRevision>1 ||
+    (row.parts??[row]).some(({shortSamples:s})=>s?.opening || s?.closing || s?.samples?.length));
+}
+
+function shortPending(db,cfg,row) {
+  if (!cfg || !hasShort(row) || !count(row.tokens) ||
+      !['done','interrupted'].includes(row.state) || row.started<Date.now()-retention) return false;
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").get()) return true;
+  return !db.prepare(`SELECT 1 FROM deliveries WHERE target=? AND protocol=2 AND kind='short'
+    AND session=? AND turn=? AND json_extract(stamp,'$[0]')=? AND json_extract(stamp,'$[1]')=?
+    AND json_extract(stamp,'$[2]')=?`).get(targetKey(cfg),row.session,row.turn,row.revision,row.tokens,row.shortRevision);
+}
+
 // A receipt covers the transmitted revision only. A changed request, task,
 // window or history row remains eligible even if an older upload finishes last.
-function pending(dir, cfg, mode, delivered, learned) {
-  const target=key([cfg.owner,cfg.ca,cfg.host,cfg.port]);
+function pending(dir,cfg,mode,short,delivered,learned,blocked) {
+  const target=targetKey(cfg);
   const now=Date.now(),since=now-retention;
   return withDb(dir,db=>{
     const localCutoff=cutoff(dir);
     ensureHistory(db,localCutoff);
     db.exec('CREATE TABLE IF NOT EXISTS deliveries (target TEXT,protocol INTEGER,session TEXT,turn TEXT,kind TEXT,stamp TEXT,ts INTEGER,PRIMARY KEY(target,protocol,session,turn,kind));'+
       'CREATE TABLE IF NOT EXISTS protocols (target TEXT PRIMARY KEY,version INTEGER)');
-    if (learned!=null) db.prepare('INSERT OR REPLACE INTO protocols VALUES(?,?)').run(target,learned);
-    if (mode==null) mode=db.prepare('SELECT version FROM protocols WHERE target=?').get(target)?.version??2;
+    if (learned!=null) remember(db,target,learned,short);
+    const cached=db.prepare('SELECT version FROM protocols WHERE target=?');
+    mode??=cached.get(target)?.version??2;
+    short??=cached.get('short:'+target)?.version===1;
     const receiptCutoff=Math.max(localCutoff,since);
     db.prepare('DELETE FROM deliveries WHERE ts<?').run(receiptCutoff);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'").get())
@@ -72,8 +99,15 @@ function pending(dir, cfg, mode, delivered, learned) {
       const ack=db.prepare('INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?,?,?,?)');
       db.exec('BEGIN IMMEDIATE');
       try {
-        for (const {data,signal,stamp,protocol} of delivered)
-          ack.run(target,protocol,data.session,data.turn,signal?'state':'turn',stamp,data.ts);
+        const current=delivered.some(i=>i.short) && db.prepare(`SELECT 1 FROM tasks t
+          JOIN task_meta m USING(scope) JOIN task_short s USING(scope)
+          JOIN history h USING(owner,session,turn)
+          WHERE t.owner=? AND t.session=? AND t.turn=? AND m.revision=? AND t.tokens=? AND h.tokens=t.tokens
+            AND s.revision=? AND t.state IN ('done','interrupted') AND h.ts>=?`);
+        for (const {data,signal,short,stamp,protocol,ts} of delivered){
+          if (short && !current.get(cfg.owner,data.session,data.turn,data.revision,data.tokens,data.shortRevision,receiptCutoff)) continue;
+          ack.run(target,protocol,data.session,data.turn,short?'short':signal?'state':'turn',stamp,ts??data.ts);
+        }
         db.exec('COMMIT');
       } catch(e) {db.exec('ROLLBACK');throw e;}
     }
@@ -117,7 +151,8 @@ function pending(dir, cfg, mode, delivered, learned) {
       const data={session,turn,ts,tokens,lifetime,observed};
       if (r.started>=since && r.started<=ts && ts-r.started<=retention) data.from=r.started;
       if (r.updated>=since && ['done','interrupted','partial'].includes(r.state)){
-        if (r.taskMeta) require('./tasks.cjs').enrichTask(db,r,{revision:r.revision,data:r.taskMeta});
+        r.owner=cfg.owner;
+        if (r.taskMeta) require('./tasks.cjs').enrichTask(db,r,{revision:r.revision,data:r.taskMeta,short:null});
         data.until=r.updated;
         const w=r.sampled>=since && r.taskTokens===tokens ? windowFor(r,attempts) : null;
         if (w?.end===r.updated) data.weekly=legacyWindow(w);
@@ -129,8 +164,37 @@ function pending(dir, cfg, mode, delivered, learned) {
       }
       queue.push({data,stamp:r.stamp,signal:false});
     }
+    if (short && mode===2 && meta && has('task_short')) {
+      const candidates=db.prepare(`SELECT h.session,h.turn,h.ts,h.tokens,h.observed,s.data shortData,s.revision shortRev ${taskFields}
+        FROM history h JOIN tasks t USING(owner,session,turn) JOIN task_meta m USING(scope)
+        JOIN task_short s USING(scope)
+        WHERE h.owner=? AND h.ts>=? AND t.started>=? AND t.started<=h.ts AND t.updated>=?
+          AND t.state IN ('done','interrupted') AND h.tokens>0 AND t.tokens=h.tokens AND h.observed<>2
+          AND s.revision>0 AND CASE WHEN json_valid(s.data) THEN json_type(s.data)='array' END
+          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=?
+            AND d.protocol=2 AND d.kind='short' AND d.session=h.session AND d.turn=h.turn
+            AND json_extract(d.stamp,'$[0]')=m.revision AND json_extract(d.stamp,'$[1]')=h.tokens
+            AND json_extract(d.stamp,'$[2]')=s.revision)
+        ORDER BY (max(h.ts,t.updated)>?),h.ts`);
+      let n=0;
+      for (const r of candidates.iterate(cfg.owner,since,since,since,target,now+300000)){
+        const {session,turn,ts,tokens,revision}=r;
+        if (blocked?.has(session+turn)) continue;
+        r.owner=cfg.owner;
+        require('./tasks.cjs').enrichTask(db,r,{revision,data:r.taskMeta,short:{revision:r.shortRev,data:r.shortData}});
+        if (!hasShort(r)) continue;
+        const {shortRevision}=r;
+        const data={session,turn,tokens,revision,shortRevision,short:shortFor(r,attempts)};
+        // Fixed per-entry budget makes the transmitted precision independent of batch order.
+        if (Buffer.byteLength(JSON.stringify(data))>63000) data.short=compactShort(data.short);
+        if (Buffer.byteLength(JSON.stringify(data))>63000) data.short=null;
+        const stamp=JSON.stringify([revision,tokens,shortRevision,key([data])]);
+        queue.push({data,stamp,ts,until:r.updated,short:true});
+        if (++n===batchSize) break;
+      }
+    }
     db.exec('COMMIT');
-    queue.sort((a,b)=>Number(future(a.data,now))-Number(future(b.data,now)));
+    queue.sort((a,b)=>Number(future(a.short?a:a.data,now))-Number(future(b.short?b:b.data,now)));
     return {queue,mode};
   });
 }
@@ -151,9 +215,11 @@ function packet(queue,owner,device,manual,filter,mode){
       data={...data,weekly:null,evidence:{...data.evidence,window:null}};
       bytes=Buffer.byteLength(JSON.stringify(data))+1;
     }
+    if (item.short && !body.shorts) bytes+=Buffer.byteLength(',"shortVersion":1,"shorts":[]');
     if (size+bytes>65536 || sent.length===batchSize) break;
     size+=bytes;
-    (item.signal?body.signals:body.rows).push(data);
+    if (item.short && !body.shorts) Object.assign(body,{shortVersion:1,shorts:[]});
+    (item.short?body.shorts:item.signal?body.signals:body.rows).push(data);
     sent.push(item);
   }
   if (queue.length && !sent.length) throw new Error('任务证据超过同步上限');
@@ -194,13 +260,14 @@ function exchange(cfg, body, timeout) {
   });
 }
 
-async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account),weekly=true,evidence } = {}) {
+async function sync(dir, account, { manual=false, filter='', background=false, cfg=pairing(dir, account),weekly=true,evidence,short } = {}) {
   if (!cfg) return null;
   if (cfg.owner !== ownerKey(account) || account.mismatch) throw new Error('配对文件与当前登录用户或工作区不匹配');
   const client=device(dir);
   const requested=!weekly?0:evidence===false?1:evidence===true?2:null;
-  let {queue,mode}=pending(dir,cfg,requested);
-  let accepted=0,expired=0;
+  let {queue,mode}=pending(dir,cfg,requested,short);
+  const blocked=new Set();
+  let accepted=0,expired=0,shortFuture=0;
   if(background && !queue.length) return {accepted:0};
   const deadline=Date.now()+(manual?30000:background?8000:1300);
   do {
@@ -209,14 +276,26 @@ async function sync(dir, account, { manual=false, filter='', background=false, c
     if(timeout<1) throw new Error('同步超时，请稍后重试');
     const result=await exchange(cfg,body,timeout);
     const learned=result.evidenceVersion===2?2:result.weeklyVersion===1?1:0;
+    const supported=supportsShort(result);
     const protocol=Math.min(learned,mode);
     if(protocol===2 && (result.digest!==key([body.rows,body.signals]) ||
         !Array.isArray(result.acknowledged) || result.acknowledged.length!==body.signals.length ||
         !result.acknowledged.every(s=>['ok','expired','future'].includes(s))))
       throw new Error('同步证据回执无效');
     const statuses=result.statuses,ack=[];
-    let signal=0,row=0,futureCount=0;
+    const verified=supported && body.shorts && result.shortDigest===key([body.shorts]) &&
+      Array.isArray(result.shortStatuses) && result.shortStatuses.length===body.shorts.length;
+    let signal=0,row=0,index=0,futureCount=0;
     for(const item of sent){
+      if (item.short){
+        const status=verified && result.shortStatuses[index++];
+        if (status==='ok') ack.push({...item,protocol});
+        else {
+          if (status==='future') shortFuture++;
+          blocked.add(item.data.session+item.data.turn);
+        }
+        continue;
+      }
       if (item.signal && protocol<2) continue;
       const status=item.signal?result.acknowledged[signal++]:statuses[row++];
       if (status==='future'){futureCount++;continue;}
@@ -227,10 +306,11 @@ async function sync(dir, account, { manual=false, filter='', background=false, c
       ack.push({...item,protocol});
     }
     const nextMode=requested==null?learned:Math.min(learned,requested);
-    const next=pending(dir,cfg,nextMode,ack,learned);
+    const next=pending(dir,cfg,nextMode,supported,ack,learned,blocked);
     queue=next.queue;mode=next.mode;
-    if (!manual || !queue.length || futureCount)
-      return {...result,accepted,expired,future:futureCount,more:queue.length>0};
+    // Finish the other pages before a rejected first page can be queued again.
+    if ((!manual && !(background && blocked.size)) || !queue.length || futureCount)
+      return {...result,accepted,expired,future:futureCount+shortFuture,more:queue.length>0,shortRetry:blocked.size>0};
   } while(true);
 }
 
@@ -238,10 +318,15 @@ async function pair(dir, account, path) {
   const cfg = config(path);
   if (cfg.owner !== ownerKey(account)) throw new Error('配对文件与当前登录用户或工作区不匹配');
   const client = device(dir);
-  await exchange(cfg,{owner:cfg.owner,device:client,rows:[],query:false,filter:''},5000);
+  const result=await exchange(cfg,{owner:cfg.owner,device:client,rows:[],query:false,filter:''},5000);
+  withDb(dir,db=>{
+    db.exec('CREATE TABLE IF NOT EXISTS protocols (target TEXT PRIMARY KEY,version INTEGER)');
+    const version=result.evidenceVersion===2?2:result.weeklyVersion===1?1:0;
+    remember(db,targetKey(cfg),version,supportsShort(result));
+  });
   const tmp = join(dir, randomUUID() + '.tmp');
   fs.writeFileSync(tmp,JSON.stringify(cfg),{flag:'wx',mode:0o600});
   fs.renameSync(tmp,clientPath(dir));
 }
 
-module.exports = { validCorrection, device, display, sync, pair, pairing, clientPath, config, batchSize, labelPattern, hex };
+module.exports = { validCorrection, device, display, sync, pair, pairing, clientPath, config, batchSize, labelPattern, hex, shortPending, supportsShort };

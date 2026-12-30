@@ -56,7 +56,7 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
       const record = await transcript(event,trace,name==='PreModelRequest').catch(()=>({}));
       if (trace && !trace.requests.some(r=>r.id===event.response_id))
         write(dir,'progress',()=>includeUnflushed(dir,event,record,trace));
-      write(dir,'task',()=>track(dir,event,record,null,launch));
+      write(dir,'task',()=>track(dir,event,record,null,launch,null,trace?.requests));
     }
     return {};
   }
@@ -106,7 +106,7 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
       }
     }
   }
-  const saved=write(dir,'task',()=>track(dir,event,meter,account,null,claim));
+  const saved=write(dir,'task',()=>track(dir,event,meter,account,null,claim,trace.requests));
   if (launch===launchSample && owner && (interrupted || meter.tokens==null))
     write(dir,'flush',()=>{if (pairing(dir,account)) launchSample(dir,'--flush','');});
   const stored = write(dir,'features',()=>{settle(dir,event,trace,owner,meter,saved?.tokens!=null);return true;});

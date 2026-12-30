@@ -8,13 +8,17 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 if sys.platform!='win32': os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'plugins'/'ikunuse'/'src'))
-from desktop import Qt, Desktop, Floating, create_app, session_quota, TEAL, PURPLE
+from desktop import Qt, Desktop, Floating, create_app, session_quota, TEAL, PURPLE, BLUE
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings
-from PySide6.QtGui import QEnterEvent, QMouseEvent
+from PySide6.QtGui import QEnterEvent, QMouseEvent, QFontDatabase
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QPushButton
 
 app=create_app()
+if sys.platform=='win32' and app.platformName()=='offscreen':
+    # Qt's offscreen backend does not discover Windows fonts.
+    for face in ('msyh.ttc','msyhbd.ttc','segoeui.ttf','seguisb.ttf'):
+        QFontDatabase.addApplicationFont(str(Path(os.environ['WINDIR'])/'Fonts'/face))
 prefs=TemporaryDirectory()
 settings=QSettings(str(Path(prefs.name)/'desktop.ini'),QSettings.IniFormat)
 patch('desktop.QSettings',return_value=settings).start()
@@ -23,6 +27,8 @@ for view in [ui.floating,ui.history]:
     view.setAttribute(Qt.WA_DontShowOnScreen)
 now=int(time.time()*1000)
 reset=now//1000+86400
+short_reset=now//1000+3600
+short=dict(left=52,reset=short_reset)
 rows=[dict(session=k,turn=str(i),tokens=1000+i,ts=now-i*30000,state='done',share='0.1%',
            opening=70,closing=69,startReset=reset,endReset=reset,used=500,capacity=1000)
       for k in ['11111111','22222222'] for i in range(4)]
@@ -77,6 +83,103 @@ ui.render(dict(data,weekly=dict(weekly,shares={'111111110':segmented},pending=[[
 assert ui.history.table.item(0,6).text()=='待结算'
 ui.render(data)
 assert ui.history.table.item(0,6).text()=='—'
+table=ui.history.table
+assert table.isColumnHidden(8) and table.isColumnHidden(9)
+base_size=ui.floating.size()
+turn=dict(share,units=2000000,opening=60,closing=52,startReset=short_reset,endReset=short_reset,
+          periods=[dict(reset=short_reset,units=2000000)])
+five=dict(shares={'111111110':turn},totals=[dict(reset=short_reset,unassigned=0)])
+dual=dict(data,weekly=weekly,short=short,fiveHour=five)
+ui.render(dual)
+app.processEvents()
+assert ui.floating.size()!=base_size
+assert all(not table.isColumnHidden(i) for i in range(10))
+assert [table.item(0,i).text() for i in (3,5,6,7,8,9)]==['0.1%','70%  →  69%','≈0.25%','已完成','60%  →  52%','≈2%']
+assert '缺' in table.item(1,9).text() and '52%' in ui.history.quota.accessibleDescription()
+assert '5 小时' in ui.floating.face.accessibleDescription() and '≈2%' in ui.floating.face.accessibleDescription()
+assert ui.floating.session.y()>=round(252*ui.floating.scale)
+history_size=ui.history.size()
+ui.history.resize(810,610)
+app.processEvents()
+scroll=table.horizontalScrollBar()
+assert scroll.maximum()>0
+scroll.setValue(scroll.maximum())
+ui.render(dict(dual,rows=[dict(rows[0],used=450),*rows[1:]]))
+app.processEvents()
+assert scroll.value()==scroll.maximum()
+ui.history.resize(history_size)
+ui.render(dict(dual,week=None))
+assert ui.floating.size()==base_size
+assert '周' not in ui.floating.tab.accessibleDescription()
+assert '5 小时' in ui.history.quota.accessibleDescription() and '周' not in ui.history.quota.accessibleDescription()
+ui.render(dict(dual,short=dict(left=0,reset=None)))
+assert '0%' in ui.history.quota.accessibleDescription() and '重置时间未知' in ui.history.quota.accessibleDescription()
+ui.render(dict(dual,short=dict(left=20,reset=now//1000-1)))
+assert ui.floating.size()==base_size and '5 小时' not in ui.history.quota.accessibleDescription()
+assert not table.isColumnHidden(9) and table.item(0,9).text()=='≈2%'
+for invalid in [None,'52%',dict(short,reset='expired'),*(dict(short,left=x) for x in (None,False,-1,101))]:
+    ui.render(dict(data,short=invalid))
+    assert ui.floating.size()==base_size and table.isColumnHidden(9)
+    assert table.item(0,9) is None
+ui.render(dict(dual,short=dict(left=52,reset=time.time()+.1)))
+assert ui.floating.size()!=base_size
+QTest.qWait(180)
+assert ui.floating.size()==base_size and '5 小时' not in ui.floating.tab.accessibleDescription()
+assert not table.isColumnHidden(9) and table.item(0,9).text()=='≈2%'
+ui.render(dict(data,rows=[dict(rows[0],shortOpening=0,shortStartReset=short_reset),*rows[1:]]))
+assert table.item(0,8).text()=='0%  →  —' and '缺' in table.item(0,9).text()
+assert '终点' in ui.history.note.text()
+ui.render(dict(dual,fiveHour=dict(five,pending=[[now-2000,None]])))
+assert table.item(0,9).text()=='待结算' and table.item(0,6).text()=='≈0.25%'
+ui.render(dict(dual,weekly=dict(weekly,pending=[[now-2000,None]])))
+assert table.item(0,9).text()=='≈2%' and table.item(0,6).text()=='待结算'
+for state in ('active','unfinished','pending'):
+    waiting=dict(dual,rows=[rows[0],dict(rows[1],state=state,started=now-6000,ts=now-3000)])
+    ui.render(waiting)
+    assert table.item(0,9).text()=='待结算'
+    ui.render(dict(waiting,fiveHour=dict(five,pending=[])))
+    assert table.item(0,9).text()=='≈2%' and table.item(0,6).text()=='待结算'
+    ui.render(dict(waiting,fiveHour=dict(five,pending=[[now-2000,None]])))
+    assert table.item(0,9).text()=='待结算'
+paused=dict(turn,segments=[[now-5000,now-4500],[now-1500,now]])
+ui.render(dict(dual,fiveHour=dict(five,shares={'111111110':paused},pending=[[now-4000,now-2000]])))
+assert table.item(0,9).text()=='≈2%'
+for flags,expected in [({},'未见下降'),({'partial':True},'未归属')]:
+    zero=dict(turn,units=0,opening=0,closing=0,periods=[dict(reset=short_reset,units=0)],**flags)
+    ui.render(dict(dual,fiveHour=dict(five,shares={'111111110':zero})))
+    assert table.item(0,8).text()=='0%  →  0%' and table.item(0,9).text()==expected
+ui.render(dict(dual,fiveHour=dict(five,shares={'111111110':dict(turn,units=0,periods=[],unavailable=True)})))
+assert '缺' in table.item(0,9).text() and '未见下降' not in table.item(0,9).text()
+only=dict(session='11111111',turn='0',state='done',ts=now,started=now-5000,tokens=1000)
+ui.render(dict(rows=[only],short=short,fiveHour=five))
+assert table.isColumnHidden(5) and table.isColumnHidden(6) and table.item(0,9).text()=='≈2%'
+assert '周' not in ui.history.note.text() and '升级' not in ui.history.note.text()
+ui.render(dict(rows=[only],short=short,fiveHour=dict(shares={},totals=[],pending=[[now-1000,None]])))
+assert table.item(0,9).text()=='待结算'
+for state in ('active','unfinished','pending'):
+    ui.render(dict(rows=[dict(only,state=state)],short=short))
+    assert table.item(0,9).text()=='待结算' and not ui.history.periods_button.isVisible()
+previous=short_reset-18000
+split=dict(turn,start=(previous-300)*1000,startReset=previous,closing=96,units=5000000,partial=True,
+           periods=[dict(reset=previous,units=2000000),dict(reset=short_reset,units=3000000,average=True)])
+missing=dict(split,periods=[],units=0,unavailable=True)
+ui.render(dict(dual,fiveHour=dict(five,shares={'111111110':missing})))
+assert '跨期' in ui.history.note.text() and '缺' in table.item(0,9).text()
+assert not ui.history.periods_button.isVisible()
+ui.render(dict(dual,fiveHour=dict(five,shares={'111111110':split})))
+assert '部分' in table.item(0,9).text() and '5 个百分点' in table.item(0,9).text()
+assert table.item(0,8).text()=='60%  跨期  96%'
+assert '跨期' in ui.history.note.text() and ui.history.periods_button.isVisible()
+ui.history.periods_button.click()
+assert ui.history.periods.isVisible() and not ui.history.chart.isVisible()
+assert ui.history.periods.rowCount()==2
+assert [ui.history.periods.item(i,1).text() for i in range(2)]==['≈2%','均速≈3%']
+assert [ui.history.periods.item(i,2).text() for i in range(2)]==['—','0 个百分点']
+table.selectRow(1)
+assert ui.history.chart.isVisible() and not ui.history.periods_button.isVisible()
+table.selectRow(0)
+ui.render(data)
+assert table.isColumnHidden(8) and ui.floating.size()==base_size
 assert not ui.floating.grab().isNull() and not ui.history.grab().isNull()
 QTest.mouseClick(ui.history.chart,Qt.LeftButton,pos=QPoint(110,60))
 assert ui.history.table.currentRow()==3
@@ -99,7 +202,7 @@ remote=dict(id='abcd1234',name='第二台设备',online=True,local=False,active=
 ui.render(dict(data,network=dict(status='online',online=2,active=1,devices=[local,remote])))
 app.processEvents()
 assert '在线设备  2 台' in ui.history.device_status.text() and ui.history.source.isEnabled()
-assert ui.floating.height()>309 and ui.history.source.count()==2
+assert ui.floating.height()>base_size.height() and ui.history.source.count()==2
 assert not ui.floating.grab().isNull()
 
 # Send events through the panel without moving the user's physical mouse.
@@ -152,9 +255,25 @@ def check_rings():
     assert colors(rings,24)==[TEAL]*4 and colors(rings,18.5)==[track]*4
     expired=snapshot(75,None,now//1000-1)
     assert expired==snapshot(None,None) and expired!=snapshot(0,0)
+    dual_rings=dict(dual,short=dict(short,left=50),week=dict(data['week'],left=75),
+                    rows=[rows[0],dict(rows[4],used=25,capacity=100)])
+    ui.render(dual_rings)
+    rings=floating.tab.grab().toImage()
+    assert colors(rings,24)==[TEAL,TEAL,TEAL,track]
+    assert colors(rings,18.5)==[BLUE,BLUE,track,track]
+    assert colors(rings,13)==[PURPLE,track,track,track]
+    assert floating.tab.accessibleDescription()=='周额度剩余 75%，5 小时剩余 50%，上下文占用 25%'
+    ui.render(dict(dual_rings,week=None))
+    rings=floating.tab.grab().toImage()
+    assert colors(rings,24)==[BLUE,BLUE,track,track]
+    assert colors(rings,18.5)==[PURPLE,track,track,track]
+    ui.render(dict(dual_rings,short=dict(short,left=0)))
+    assert colors(floating.tab.grab().toImage(),18.5)==[track]*4
+    ui.render(dict(dual_rings,short=dict(short,reset=now//1000-1)))
+    assert floating.tab.grab().toImage()==snapshot(75,25)
 
 for edge,target in [
-        ('left',QPoint(area.left()+12,middle.y())),
+        ('left',QPoint(area.left()+(12 if area.width()-floating.width()>32 else 0),middle.y())),
         ('right',QPoint(area.right()-floating.width()+1,middle.y())),
         ('top',QPoint(middle.x(),area.top()-5)),
         ('bottom',QPoint(middle.x(),area.bottom()-floating.height()+1))]:
@@ -168,8 +287,14 @@ for edge,target in [
     ui.render(data)
     assert floating.geometry()==docked
     hover()
+    peers=[dict(remote,id='abcd123'+str(i)) for i in range(3)]
+    ui.render(dict(dual,network=dict(status='online',online=4,active=3,devices=[local,*peers])))
+    assert area.contains(floating.geometry())
+    controls=floating.face.findChildren(QPushButton)
+    assert all(floating.face.rect().contains(b.geometry()) for b in controls)
+    assert not any(a.geometry().intersects(b.geometry()) for i,a in enumerate(controls) for b in controls[i+1:])
     ui.render(dict(data,network=dict(status='online',online=2,active=1,devices=[local,remote])))
-    assert area.contains(floating.geometry()) and floating.height()>329
+    assert area.contains(floating.geometry()) and floating.height()>base_size.height()
     with patch('desktop.QCursor') as cursor:
         cursor.pos.return_value=floating.geometry().center()
         floating.fold_if_outside()
@@ -211,6 +336,66 @@ ui.render(dict(data,rows=[aborted,*rows[1:]],
 assert ui.history.table.item(0,6).text()=='≈0.25%'
 ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=ledger)))
 assert ui.history.table.item(0,6).text()=='≈0.25%'
+remote_turn=dict(turn,device=remote['id'],tokens=599)
+remote_five=dict(five,local=local['id'],shares={'333333330':remote_turn})
+network=dict(status='online',online=2,active=0,devices=[local,dict(synced,short=short)],weekly=ledger)
+# A runs [0,10] and [20,30]. B is entirely in the pause, C overlaps a run.
+first=now-30000
+a=dict(only,started=first,revision=6,segments=[[first,first+10000],[first+20000,now]])
+b=dict(only,session='33333333',tokens=599,state='synced',started=first+12000,ts=first+18000,revision=5)
+c=dict(b,turn='1',started=first+22000,ts=first+26000)
+peer=dict(synced,rows=[c,b])
+shares={r['session']+r['turn']:dict(remote_turn,start=r['started'],end=r['ts'],revision=5) for r in (b,c)}
+for pending in (True,False):
+    prior=dict(turn,device=local['id'],revision=6 if pending else 5)
+    split_five=dict(remote_five,shares={**shares,'111111110':prior})
+    ui.render(dict(dual,rows=[dict(a,shortPending=pending)],
+                   network=dict(network,devices=[local,peer],fiveHour=split_five)))
+    assert table.item(1,9).text()=='≈2%' and table.item(0,9).text()=='待结算'
+    assert ui.floating.current_row().get('shortWaiting')
+    ui.render(dict(dual,rows=[dict(a,segments=None,shortPending=pending)],
+                   network=dict(network,devices=[local,peer],fiveHour=split_five)))
+    assert table.item(1,9).text()=='待结算'
+snapshots=dict(ledger,shares={'333333330':dict(remote_share,start=b['started'],end=b['ts'],revision=5,opening=80,closing=0),
+                              '111111110':dict(share,device=local['id'],opening=90,closing=88)})
+ui.render(dict(data,network=dict(network,devices=[local,peer],weekly=snapshots)))
+assert table.item(1,5).text()=='80%  →  0%' and table.item(1,6).text()=='≈0.25%'
+assert ui.history.rows[1]['startReset']==ui.history.rows[1]['endReset']==reset
+table.selectRow(1)
+assert '账户周额度减少 80 个百分点' in ui.history.note.text()
+other=dict(peer,rows=[dict(b,closing=98,endReset=reset+604800)])
+ui.render(dict(data,network=dict(network,devices=[local,other],weekly=snapshots)))
+assert '跨重置周期' in ui.history.note.text() and '账户周额度减少' not in ui.history.note.text()
+assert ui.sessions['11111111'][0]['opening']==70 and ui.sessions['11111111'][0]['closing']==69
+ui.render(dict(data,network=dict(network,devices=[local,peer],weekly=dict(snapshots,pending=[[b['ts']-1000,None]]))))
+assert table.item(1,6).text()=='待结算'
+ui.render(dict(data,network=dict(network,devices=[local,dict(peer,rows=[dict(b,revision=6)])],weekly=snapshots)))
+assert table.item(0,5).text()=='—'
+for revision,expected in [(5,'≈2%'),(6,'待结算')]:
+    revisions=dict(remote_five,shares={'333333330':remote_turn,'111111110':dict(turn,revision=5,device=local['id'])})
+    ui.render(dict(dual,rows=[dict(only,revision=revision)],network=dict(network,fiveHour=revisions)))
+    assert table.item(0,9).text()==expected and table.item(0,6).text()=='≈0.25%'
+    assert ui.floating.current_row().get('shortOpening')==(60 if revision==5 else None)
+running=dict(remote,rows=[dict(remote['rows'][0],started=now-1000)])
+ui.render(dict(dual,rows=[dict(only,revision=5)],network=dict(network,devices=[local,running],fiveHour=revisions)))
+assert table.item(0,9).text()=='待结算' and ui.floating.current_row().get('shortWaiting')
+ui.render(dict(dual,network=dict(network,fiveHour=remote_five)))
+assert table.item(0,8).text()=='60%  →  52%' and table.item(0,9).text()=='≈2%'
+assert '52%' in ui.history.period.text() and '62%' in ui.history.period.text()
+ui.render(dict(data,network=dict(network,fiveHour=remote_five)))
+assert table.item(0,8).text()=='60%  →  52%' and '5 小时' not in ui.history.quota.accessibleDescription()
+ui.render(dict(dual,network=dict(network,fiveHour=dict(remote_five,shares={},truncated=True))))
+assert '省略' in table.item(0,9).text() and table.item(0,6).text()=='≈0.25%'
+ui.render(dict(dual,network=dict(network,fiveHour=dict(remote_five,pending=[[now-1000,None]]))))
+assert table.item(0,9).text()=='待结算' and table.item(0,6).text()=='≈0.25%'
+ui.render(dict(dual,rows=[dict(rows[0],started=now-2000,shortPending=True)],
+               network=dict(network,fiveHour=remote_five)))
+assert table.item(0,9).text()=='待结算' and table.item(0,6).text()=='≈0.25%'
+ui.render(dict(dual,network=dict(network,shortUpgradeRequired=True)))
+assert '升级' in table.item(0,9).text() and table.item(0,6).text()=='≈0.25%'
+assert '5 小时' in ui.history.device_status.text() and '升级' in ui.history.device_status.text()
+ui.render(dict(data,network=dict(network,shortUpgradeRequired=True)))
+assert table.isColumnHidden(9) and '升级' not in ui.history.device_status.text()
 ui.render(dict(data,network=dict(status='online',online=2,active=0,devices=[local,synced],weekly=ledger,upgradeRequired=True)))
 assert '升级' in ui.history.note.text() and '0.25%' not in ui.history.table.item(0,6).text()
 assert '升级' in ui.history.device_status.text()
@@ -221,6 +406,8 @@ assert '在线设备  1 台' in ui.history.device_status.text() and '离线' in 
 ui.render(dict(data,network=dict(status='offline')))
 assert '同步离线' in ui.history.device_status.text() and ui.history.source.count()==1
 assert ui.history.remote is None and '33333333' not in ui.history.sessions
+ui.render(dict(dual,network=dict(status='offline')))
+assert '离线' in table.item(0,9).text() and '升级' not in ui.history.note.text()
 ui.render({'rows':[],'error':'offline'})
 assert ui.floating.active() is None and ui.history.table.rowCount()==0
 if sys.platform=='win32':

@@ -4,14 +4,20 @@ import os
 from pathlib import Path
 import sys
 import time
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 if sys.platform!='win32': os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'plugins'/'ikunuse'/'src'))
-from desktop import Qt, Desktop, create_app, session_quota
-from PySide6.QtCore import QPoint
+from desktop import Qt, Desktop, Floating, create_app, session_quota, TEAL, PURPLE
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings
+from PySide6.QtGui import QEnterEvent, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
 app=create_app()
+prefs=TemporaryDirectory()
+settings=QSettings(str(Path(prefs.name)/'desktop.ini'),QSettings.IniFormat)
+patch('desktop.QSettings',return_value=settings).start()
 ui=Desktop()
 for view in [ui.floating,ui.history]:
     view.setAttribute(Qt.WA_DontShowOnScreen)
@@ -68,6 +74,92 @@ app.processEvents()
 assert '在线设备  2 台' in ui.history.device_status.text() and ui.history.source.isEnabled()
 assert ui.floating.height()>309 and ui.history.source.count()==2
 assert not ui.floating.grab().isNull()
+
+# Send events through the panel without moving the user's physical mouse.
+floating=ui.floating
+tiny=QRect(0,0,400,400)
+assert Floating.dock_edge(QRect(19,5,362,390),tiny) is None
+assert Floating.dock_edge(QRect(19,10,362,390),tiny)=='bottom'
+secondary=QRect(-1920,-300,1920,1040)
+assert Floating.dock_edge(QRect(-378,0,362,365),secondary)=='right'
+assert Floating.dock_edge(QRect(-379,0,362,365),secondary) is None
+area=app.primaryScreen().availableGeometry()
+middle=area.center()-floating.rect().center()
+floating.move(middle)
+def drag_to(target):
+    start=floating.face.mapToGlobal(QPoint(65,30))
+    stop=start+target-floating.pos()
+    for kind,pos,key,buttons in [
+        (QEvent.MouseButtonPress,start,Qt.LeftButton,Qt.LeftButton),
+        (QEvent.MouseMove,stop,Qt.NoButton,Qt.LeftButton),
+        (QEvent.MouseButtonRelease,stop,Qt.LeftButton,Qt.NoButton)]:
+        local=floating.face.mapFromGlobal(pos)
+        app.sendEvent(floating.face,QMouseEvent(kind,QPointF(local),QPointF(pos),key,buttons,Qt.NoModifier))
+
+def hover():
+    point=QPointF(floating.rect().center())
+    app.sendEvent(floating,QEnterEvent(point,point,QPointF(floating.geometry().center())))
+    assert floating.face.isVisible() and floating.fold_timer.isActive()
+    assert area.contains(floating.geometry())
+
+def check_rings():
+    # Sample each quadrant in the rendered widget, accounting for high-DPI screens.
+    def colors(image,radius):
+        mid=image.width()/2
+        d=radius*image.devicePixelRatio()/2**0.5
+        return [image.pixelColor(int(mid+x*d),int(mid+y*d)).name()
+                for x,y in [(1,-1),(1,1),(-1,1),(-1,-1)]]
+    def snapshot(left,used,expires=reset):
+        # The pinned session is second in the list and differs from the newest one.
+        ui.render(dict(data,week=dict(left=left,reset=expires),
+                       rows=[rows[0],dict(rows[4],used=used,capacity=100)]))
+        return floating.tab.grab().toImage()
+    track='#e3e8f1'
+    rings=snapshot(75,25)
+    assert colors(rings,24)==[TEAL,TEAL,TEAL,track]
+    assert colors(rings,18.5)==[PURPLE,track,track,track]
+    assert floating.tab.accessibleDescription()=='周额度剩余 75%，上下文占用 25%'
+    rings=snapshot(0,120)
+    assert colors(rings,24)==[track]*4 and colors(rings,18.5)==[PURPLE]*4
+    rings=snapshot(100,0)
+    assert colors(rings,24)==[TEAL]*4 and colors(rings,18.5)==[track]*4
+    expired=snapshot(75,None,now//1000-1)
+    assert expired==snapshot(None,None) and expired!=snapshot(0,0)
+
+for edge,target in [
+        ('left',QPoint(area.left()+12,middle.y())),
+        ('right',QPoint(area.right()-floating.width()+1,middle.y())),
+        ('top',QPoint(middle.x(),area.top()-5)),
+        ('bottom',QPoint(middle.x(),area.bottom()-floating.height()+1))]:
+    drag_to(target)
+    assert floating.edge==edge and floating.tab.isVisible(), (edge,floating.geometry())
+    assert floating.size()==floating.tab.size() and not floating.face.isVisible()
+    docked=floating.geometry()
+    assert area.contains(docked)
+    if edge=='left': check_rings()
+    ui.render(data)
+    assert floating.geometry()==docked
+    hover()
+    ui.render(dict(data,network=dict(status='online',online=2,active=1,devices=[local,remote])))
+    assert area.contains(floating.geometry()) and floating.height()>329
+    with patch('desktop.QCursor') as cursor:
+        cursor.pos.return_value=floating.geometry().center()
+        floating.fold_if_outside()
+        assert floating.face.isVisible()
+        cursor.pos.return_value=area.topLeft()-QPoint(10,10)
+        with patch('desktop.QApplication.activePopupWidget',return_value=floating.session):
+            floating.fold_if_outside()
+            assert floating.face.isVisible()
+        QTest.qWait(330)
+        assert floating.tab.isVisible() and floating.geometry()==docked
+    restored=Floating(ui)
+    assert restored.edge==edge and restored.geometry()==docked
+    restored.deleteLater()
+    hover()
+    drag_to(middle)
+    assert floating.edge is None and floating.face.isVisible() and not floating.fold_timer.isActive()
+    assert settings.value('position')==middle and not settings.contains('dockEdge')
+
 ui.history.source.setCurrentIndex(1)
 assert ui.history.current=='33333333' and ui.history.table.item(0,2).text()=='599'
 assert ui.floating.active()=='22222222' and '62%' in ui.history.period.text()
@@ -92,8 +184,7 @@ assert ui.history.remote is None and '33333333' not in ui.history.sessions
 ui.render({'rows':[],'error':'offline'})
 assert ui.floating.active() is None and ui.history.table.rowCount()==0
 if sys.platform=='win32':
-    from tempfile import TemporaryDirectory
-    from unittest.mock import Mock, patch
+    from unittest.mock import Mock
     import windows_follow as w
     # Hidden, owned and tool windows must not keep the dashboard running.
     with patch.object(w,'win32gui') as gui, patch.object(w,'win32process') as proc, \

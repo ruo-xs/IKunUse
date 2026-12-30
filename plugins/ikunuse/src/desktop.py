@@ -3,8 +3,8 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from PySide6.QtCore import Qt, QRectF, QSize, QProcess, QSettings, QTimer
-from PySide6.QtGui import (QPainter, QColor, QFont, QIcon, QPixmap, QLinearGradient,
+from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QProcess, QSettings, QTimer
+from PySide6.QtGui import (QCursor, QPainter, QPen, QColor, QFont, QIcon, QPixmap, QLinearGradient,
                            QFontMetrics, QShortcut, QKeySequence)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QLabel,
@@ -159,11 +159,18 @@ def label(value,size=13,color=INK,bold=False):
     return widget
 
 class Floating(QWidget):
+    SNAP=16
+
     def __init__(self, app):
         super().__init__()
         self.app=app
         self.pinned=True
         self.fixed=None
+        self.edge=None
+        self.drag_offset=None
+        self.fold_timer=QTimer(self)
+        self.fold_timer.setInterval(250)
+        self.fold_timer.timeout.connect(self.fold_if_outside)
         version=QApplication.applicationVersion()
         self.setWindowTitle('IKunUse'+(' v'+version if version else '')+' · 用量悬浮窗')
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -182,8 +189,15 @@ class Floating(QWidget):
         self.face.paintEvent=self.draw
         self.face.setCursor(Qt.ArrowCursor)
         self.face.setMouseTracking(True)
-        self.face.mousePressEvent=self.drag
         self.logo=icon('logo','white')
+        self.tab=QPushButton(self)
+        self.tab.setFixedSize(54,54)
+        self.tab.paintEvent=self.draw_tab
+        self.tab.setAccessibleName('展开 IKunUse 用量悬浮窗')
+        self.tab.setCursor(Qt.PointingHandCursor)
+        self.tab.setStyleSheet('QPushButton{background:transparent;border:none}')
+        self.tab.clicked.connect(self.expand)
+        self.tab.hide()
         if version:
             badge=QLabel('v'+version,self.face)
             badge.setFont(font(11,True,True))
@@ -207,14 +221,101 @@ class Floating(QWidget):
         self.restore()
 
     def restore(self):
+        settings=QSettings()
+        edge=settings.value('dockEdge')
+        anchor=settings.value('dockAnchor')
+        if edge in ('left','right','top','bottom') and isinstance(anchor,QPoint) and QApplication.screenAt(anchor):
+            self.edge,self.anchor=edge,anchor
+            self.place(True)
+            return
         area=QApplication.primaryScreen().availableGeometry()
-        pos=QSettings().value('position')
+        pos=settings.value('position')
         if pos and any(s.availableGeometry().contains(pos+self.rect().center()) for s in QApplication.screens()):
             self.move(pos)
         else: self.move(area.right()-self.width()-10,area.top()+38)
 
-    def drag(self,e):
-        if e.button()==Qt.LeftButton: self.windowHandle().startSystemMove()
+    def place(self,folded):
+        self.tab.setVisible(folded)
+        self.face.setVisible(not folded)
+        self.card.setVisible(not folded)
+        self.setFixedSize(self.tab.size() if folded else self.card.size()+QSize(24,26))
+        if not self.edge or self.drag_offset is not None: return
+        screen=QApplication.screenAt(self.anchor) or self.screen()
+        area=screen.availableGeometry()
+        rect=self.rect()
+        rect.moveCenter(self.anchor)
+        rect.moveLeft(max(area.left(),min(rect.left(),area.right()-rect.width()+1)))
+        rect.moveTop(max(area.top(),min(rect.top(),area.bottom()-rect.height()+1)))
+        pad=3 if folded else 0
+        if self.edge=='left': rect.moveLeft(area.left()+pad)
+        elif self.edge=='right': rect.moveRight(area.right()-pad)
+        elif self.edge=='top': rect.moveTop(area.top()+pad)
+        else: rect.moveBottom(area.bottom()-pad)
+        self.move(rect.topLeft())
+
+    def expand(self):
+        if self.edge and not self.tab.isHidden():
+            self.place(False)
+            self.fold_timer.start()
+
+    def enterEvent(self,event):
+        self.expand()
+        super().enterEvent(event)
+
+    def fold_if_outside(self):
+        if self.drag_offset is not None or QApplication.activePopupWidget() or self.geometry().contains(QCursor.pos()):
+            return
+        self.fold_timer.stop()
+        self.place(True)
+
+    def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton and self.tab.isHidden():
+            self.dragging=False
+            self.drag_offset=event.globalPosition().toPoint()-self.pos()
+
+    def mouseMoveEvent(self,event):
+        if self.drag_offset is None or not event.buttons() & Qt.LeftButton: return
+        pos=event.globalPosition().toPoint()-self.drag_offset
+        if not self.dragging and (pos-self.pos()).manhattanLength()<4: return
+        self.dragging=True
+        self.move(pos)
+
+    @classmethod
+    def dock_edge(cls,rect,area):
+        # Keep room to undock even when display scaling leaves little free space.
+        distances={}
+        for first,last,gap,offset in [
+                ('left','right',area.width()-rect.width(),rect.left()-area.left()),
+                ('top','bottom',area.height()-rect.height(),rect.top()-area.top())]:
+            if gap<2: continue
+            threshold=min(cls.SNAP,(gap-2)//2)
+            if offset<=threshold: distances[first]=offset
+            if gap-offset<=threshold: distances[last]=gap-offset
+        return min(distances,key=distances.get,default=None)
+
+    def mouseReleaseEvent(self,event):
+        if event.button()!=Qt.LeftButton or self.drag_offset is None: return
+        self.drag_offset=None
+        if not self.dragging: return
+        self.dragging=False
+        self.fold_timer.stop()
+        screen=QApplication.screenAt(event.globalPosition().toPoint()) or self.screen()
+        area=screen.availableGeometry()
+        rect=self.geometry()
+        self.edge=self.dock_edge(rect,area)
+        self.anchor=rect.intersected(area).center()
+        self.place(bool(self.edge))
+        self.save_position()
+
+    def save_position(self):
+        settings=QSettings()
+        if self.edge:
+            settings.setValue('dockEdge',self.edge)
+            settings.setValue('dockAnchor',self.anchor)
+        else:
+            settings.remove('dockEdge')
+            settings.remove('dockAnchor')
+            settings.setValue('position',self.pos())
 
     def toggle_pin(self):
         self.pinned=not self.pinned
@@ -224,11 +325,18 @@ class Floating(QWidget):
         self.show()
 
     def closeEvent(self,event):
-        QSettings().setValue('position',self.pos())
+        self.fold_timer.stop()
+        self.drag_offset=None
+        if self.edge: self.place(True)
+        self.save_position()
         super().closeEvent(event)
 
     def active(self):
         return self.fixed if self.fixed in self.app.sessions else next(iter(self.app.sessions),None)
+
+    def current_row(self):
+        rows=self.app.sessions.get(self.active())
+        return rows[0] if rows else {}
 
     def select_session(self):
         menu=QMenu(self)
@@ -254,21 +362,49 @@ class Floating(QWidget):
         self.peers=[d for d in (net or {}).get('devices',[]) if not d['local'] and d['online']]
         self.peers.sort(key=lambda d:-d['active'])
         extra=36+min(3,len(self.peers))*25 if net else 0
-        if self.height()!=329+extra:
-            self.setFixedHeight(329+extra)
+        if self.card.height()!=303+extra:
             self.card.resize(338,303+extra)
             self.face.resize(self.card.size())
-            screen=self.screen().availableGeometry()
-            if self.geometry().bottom()>screen.bottom():
-                self.move(self.x(),max(screen.top(),screen.bottom()-self.height()))
+            if self.tab.isHidden():
+                self.place(False)
+                screen=self.screen().availableGeometry()
+                if self.geometry().bottom()>screen.bottom():
+                    self.move(self.x(),max(screen.top(),screen.bottom()-self.height()+1))
+        self.tab.setAccessibleDescription('周额度剩余 '+pct(current_week(self.app.data).get('left'))+
+                                          '，上下文占用 '+pct(context(self.current_row())))
+        self.tab.update()
         self.face.update()
+
+    def draw_tab(self,event):
+        p=QPainter(self.tab)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(Qt.white)
+        p.drawEllipse(QRectF(self.tab.rect()))
+        p.setBrush(Qt.NoBrush)
+        for inset,value,color in [(3,current_week(self.app.data).get('left'),TEAL),
+                                  (8.5,context(self.current_row()),PURPLE)]:
+            ring=QRectF(self.tab.rect()).adjusted(inset,inset,-inset,-inset)
+            if value is None:
+                p.setPen(QPen(QColor('#bac3d5'),2,Qt.DashLine,Qt.FlatCap))
+                p.drawEllipse(ring)
+                continue
+            p.setPen(QPen(QColor('#e3e8f1'),3.5))
+            p.drawEllipse(ring)
+            if value>0:
+                # Rounded ends would close the gap before the meter reaches 100%.
+                cap=Qt.RoundCap if 3<value<97 else Qt.FlatCap
+                p.setPen(QPen(QColor(color),3.5,Qt.SolidLine,cap))
+                if value>=100: p.drawEllipse(ring)
+                else: p.drawArc(ring,90*16,-round(360*16*value/100))
+        self.logo.paint(p,14,14,26,26)
+        p.end()
 
     def draw(self,event):
         p=QPainter(self.face)
         p.setRenderHint(QPainter.Antialiasing)
         data=self.app.data
-        rows=self.app.sessions.get(self.active(),[])
-        r=rows[0] if rows else {}
+        r=self.current_row()
         self.logo.paint(p,20,15,23,23)
         text(p,51,10,68,32,'IKunUse',17,INK,True,num=True)
         status=task_status(r) if r else ('连接中' if not data else '无数据')

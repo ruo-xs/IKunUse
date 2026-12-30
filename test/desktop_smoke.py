@@ -35,6 +35,21 @@ badge=next(b for b in ui.floating.face.findChildren(QLabel) if b.toolTip()=='v'+
 assert badge.isVisible() and badge.text()==badge.fontMetrics().elidedText(badge.toolTip(),Qt.ElideRight,badge.width()-4)
 ui.floating.open_history()
 app.processEvents()
+def check_taskbar():
+    if sys.platform!='win32': return
+    for window in (ui.floating,ui.history):
+        assert window.windowType()==Qt.Tool
+        assert window.testAttribute(Qt.WA_QuitOnClose)
+        if app.platformName()=='windows':
+            import win32con,win32gui
+            flags=win32gui.GetWindowLong(int(window.winId()),win32con.GWL_EXSTYLE)
+            assert flags & win32con.WS_EX_TOOLWINDOW and not flags & win32con.WS_EX_APPWINDOW
+
+check_taskbar()
+for pinned in (False,True):
+    ui.floating.toggle_pin()
+    assert ui.floating.pinned==pinned and ui.floating.isVisible()
+    check_taskbar()
 assert ui.history.table.rowCount()==4 and len(ui.sessions)==2
 assert '1 个百分点' in session_quota(ui.history.rows,data)
 share=dict(units=250000,tokens=1000,start=now-5000,end=now,reset=reset)
@@ -133,6 +148,7 @@ for edge,target in [
         ('bottom',QPoint(middle.x(),area.bottom()-floating.height()+1))]:
     drag_to(target)
     assert floating.edge==edge and floating.tab.isVisible(), (edge,floating.geometry())
+    check_taskbar()
     assert floating.size()==floating.tab.size() and not floating.face.isVisible()
     docked=floating.geometry()
     assert area.contains(docked)

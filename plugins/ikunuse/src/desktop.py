@@ -173,7 +173,9 @@ class Floating(QWidget):
         self.fold_timer.timeout.connect(self.fold_if_outside)
         version=QApplication.applicationVersion()
         self.setWindowTitle('IKunUse'+(' v'+version if version else '')+' · 用量悬浮窗')
-        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        kind=Qt.Tool if sys.platform=='win32' else Qt.Window
+        self.setWindowFlags(kind | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_QuitOnClose)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedSize(362,329)
         self.card=QFrame(self)
@@ -320,6 +322,8 @@ class Floating(QWidget):
     def toggle_pin(self):
         self.pinned=not self.pinned
         self.setWindowFlag(Qt.WindowStaysOnTopHint,self.pinned)
+        # Qt resets this attribute when the tool window flags change.
+        self.setAttribute(Qt.WA_QuitOnClose)
         self.pin.setIcon(icon('pin',PURPLE if self.pinned else MUTED))
         self.pin.setToolTip('取消置顶' if self.pinned else '窗口置顶')
         self.show()
@@ -543,6 +547,10 @@ class Quota(QWidget):
 class History(QWidget):
     def __init__(self,app):
         super().__init__()
+        if sys.platform=='win32':
+            self.setWindowFlags(Qt.Tool | Qt.WindowTitleHint | Qt.WindowSystemMenuHint |
+                                Qt.WindowMaximizeButtonHint | Qt.WindowCloseButtonHint)
+            self.setAttribute(Qt.WA_QuitOnClose)
         self.app=app
         self.rows=[]
         self.current=None

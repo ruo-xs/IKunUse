@@ -51,6 +51,7 @@ function valid(payload,owner) {
       !Array.isArray(payload.rows) || payload.rows.length > batchSize) return false;
   if (payload.signals!=null && (!Array.isArray(payload.signals) || payload.signals.length>batchSize ||
       !payload.signals.every(validSignal))) return false;
+  if (payload.bounds!==undefined && (!Array.isArray(payload.bounds) || payload.bounds.length>batchSize)) return false;
   return payload.rows.every(r => r && typeof r.session === 'string' && hex.test(r.session) &&
     typeof r.turn === 'string' && hex.test(r.turn) && count(r.tokens) !== null &&
     count(r.ts) !== null && (r.from==null || (count(r.from) && r.from<=r.ts && r.ts-r.from<=retention)) &&
@@ -107,7 +108,7 @@ function views(result,visible,weekly,fiveHour,pending,limit){
   select(fiveHour,result.fiveHour,false);
 }
 
-function ingest(hub, {owner, device, rows, query, filter, signals=[], shorts=[], live},limit=1024*1024) {
+function ingest(hub, {owner, device, rows, query, filter, signals=[], shorts=[], bounds=[], live},limit=1024*1024) {
   return withDb(hub, db => {
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -122,13 +123,14 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], shorts=[],
       const now=Date.now();
       createLedger(db,now);
       const save=rows.length && writer(db,owner,now), state=lifecycle(db,owner,now);
-      const statuses=rows.map(r=>{
+      const decisions=rows.map(r=>{
         if (r.ts<now-retention) return 'expired';
         if (r.ts>now+300000 || r.until>now+300000 || r.evidence?.correction?.closedAt>now+300000) return 'future';
-        const changed=save(device.id,r);
-        state.record(device.id,r,true,changed);
-        return 'ok';
+        const decision=save(device.id,r);
+        state.record(device.id,r,decision);
+        return decision;
       });
+      const statuses=decisions.map(d=>d==='expired'||d==='future'?d:'ok');
       const acknowledged=signals.map(r=>{
         if (r.ts<now-retention) return 'expired';
         if (r.ts>now+300000) return 'future';
@@ -136,22 +138,40 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], shorts=[],
         return 'ok';
       });
       const saveShort=shorts.length && shortWriter(db,owner,device.id,now);
-      const shortStatuses=shorts.map(s=>validShortEntry(s)?saveShort(s):'invalid');
+      const shortStatuses=shorts.map(s=>{
+        if (!validShortEntry(s)) return 'invalid';
+        if (rows.some((r,i)=>decisions[i]==='ignored' && r.session===s.session && r.turn===s.turn &&
+            r.evidence.revision===s.revision && r.tokens===s.tokens)) return 'unmatched';
+        return saveShort(s);
+      });
       const result={owner,statuses,weeklyVersion:1,evidenceVersion:2,acknowledged,
-        digest:key([rows,signals]),shortVersion:1,shortStatuses};
+        digest:key([rows,signals]),shortVersion:1,shortStatuses,lifecycleVersion:1,
+        decisions,decisionDigest:key([rows,decisions])};
+      if (bounds.length) {
+        result.boundStatuses=bounds.map(r=>state.bound(device.id,r));
+        if (!result.boundStatuses.includes('invalid')) result.boundDigest=key([bounds,result.boundStatuses]);
+      }
       // A malformed, deeply nested extension must not roll back verified base rows.
       try {result.shortDigest=key([shorts]);}
       catch (e) {if (!(e instanceof RangeError)) throw e;}
       if (live) for(const peer of live) peer.tasks=peer.tasks.filter(r=>state.visible(peer.id,r));
       if (query) {
         // Recompute from all retained turns, independently of display pagination and arrival order.
-        const turns=db.prepare(`SELECT h.session,h.turn,h.tokens,h.observed,max(h.ts,coalesce(w.updated,0)) ts,o.device,coalesce(a.revision,0) revision,w.started AS "from",w.window
+        const turns=db.prepare(`SELECT h.session,h.turn,h.tokens,h.observed,max(h.ts,coalesce(w.updated,0)) ts,o.device,coalesce(json_extract(a.data,'$.revision'),0) revision,
+            coalesce(w.started,(SELECT min(json_extract(peer.data,'$.knownFrom')) FROM reports peer
+              WHERE peer.owner=h.owner AND peer.session=h.session AND peer.turn=h.turn AND peer.version=2
+              AND json_extract(peer.data,'$.tokens')=h.tokens
+              AND max(json_extract(peer.data,'$.ts'),coalesce(json_extract(peer.data,'$.until'),0))=max(h.ts,coalesce(w.updated,0)))) AS "from",w.window,
+            json_extract(source.data,'$.segments') segments
           FROM history h JOIN origins o USING(owner,session,turn)
           LEFT JOIN weekly w ON w.owner=h.owner AND w.session=h.session AND w.turn=h.turn AND w.tokens=h.tokens
-          LEFT JOIN activity a ON a.owner=h.owner AND a.session=h.session AND a.turn=h.turn AND a.device=o.device AND a.phase=2
+          LEFT JOIN reports a ON a.owner=h.owner AND a.session=h.session AND a.turn=h.turn AND a.device=o.device AND a.version=2
+          LEFT JOIN reports source ON source.owner=h.owner AND source.session=h.session AND source.turn=h.turn
+            AND source.device=w.source AND source.version=2 AND json_extract(source.data,'$.tokens')=h.tokens
           WHERE h.owner=? ORDER BY ts DESC,h.session,h.turn`).all(owner);
         for (const r of turns) {
           r.weekly=JSON.parse(r.window);
+          r.segments=JSON.parse(r.segments);
           if (r.weekly?.start<now-retention) r.weekly=null;
         }
         result.devices = db.prepare('SELECT d.id,d.name,d.seen,count(h.turn) AS turns, ' +
@@ -169,12 +189,13 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], shorts=[],
         for (const r of result.history) r.revision=revisions.get(r.session+r.turn);
         const visible=device ? result.history : turns.slice(0,2048);
         const shortTurns=selectShorts(db,owner,turns,now);
-        const weekly=allocate(turns);
+        const gaps=state.unknown();
+        const weekly=allocate(turns.concat(gaps));
         for (const r of turns) {
           const share=weekly.shares[r.session+r.turn];
           if (share) Object.assign(share,{opening:r.weekly.opening,closing:r.weekly.closing});
         }
-        views(result,visible,weekly,allocateShort(shortTurns),state.pending(),limit);
+        views(result,visible,weekly,allocateShort(shortTurns.concat(gaps)),state.pending(),limit);
         if (!device && shortTurns.slice(visible.length).some(r=>r.short)) result.fiveHour.truncated=true;
       }
       db.exec('COMMIT');
@@ -218,7 +239,7 @@ function server(dir) {
         delete payload.shorts;
       }
       end(200,ingest(hub,{...payload,live:undefined}));
-      if (payload.rows.length || payload.signals?.length || payload.shorts?.length) live.changed();
+      if (payload.rows.length || payload.signals?.length || payload.shorts?.length || payload.bounds?.length) live.changed();
     } catch { end(400); }
   });
   app.maxConnections=128;

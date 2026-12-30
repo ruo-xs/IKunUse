@@ -2,7 +2,7 @@
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { dirname } = require('node:path');
-const { withDb, defaultDir, cutoff, issue, key, count, total, ownerKey, turnKey,
+const { withDb, defaultDir, cutoff, issue, key, count, total, ownerKey, turnKey, retention,
   ensureAttempts, ensureLocalHistory, mergeTurn, readSaved } = require('./meter.cjs');
 const { verified } = require('./report.cjs');
 const { readAccount } = require('./account.cjs');
@@ -19,17 +19,78 @@ function tasks(db, since) {
     CREATE INDEX IF NOT EXISTS task_turn ON tasks(owner,session,turn);
     CREATE TABLE IF NOT EXISTS task_meta (
       scope TEXT PRIMARY KEY REFERENCES tasks(scope) ON DELETE CASCADE, revision INTEGER, data TEXT);
+    CREATE TABLE IF NOT EXISTS task_context (
+      scope TEXT PRIMARY KEY REFERENCES tasks(scope) ON DELETE CASCADE, at INTEGER, seq INTEGER, hookAt INTEGER, model TEXT);
     CREATE TABLE IF NOT EXISTS closing (scope TEXT PRIMARY KEY, id TEXT, entered INTEGER);`);
   ensureShort(db);
   // A newly completed response can change progress without changing the turn total.
   for (const table of ['tasks','attempts']) for (const action of ['INSERT','UPDATE']) {
-    db.exec(`CREATE TRIGGER IF NOT EXISTS bump_${table}_${action} AFTER ${action} ON ${table} BEGIN
+    // Context is local display data. Upgrading the old trigger must not change
+    // which updates to any of the other fields advance the sync revision.
+    const base=table==='tasks' && action==='UPDATE';
+    const columns=base ? ' OF scope,session,turn,owner,started,updated,state,tokens,startOwner,startLeft,startReset,sampled,endLeft,endReset' : '';
+    const sql=`CREATE TRIGGER IF NOT EXISTS bump_${table}_${action} AFTER ${action}${columns} ON ${table} BEGIN
       INSERT INTO task_meta(scope,revision,data) SELECT scope,1,'{}' FROM tasks
         WHERE scope=NEW.${table==='tasks'?'scope':'turn'}
         ON CONFLICT(scope) DO UPDATE SET revision=revision+1;
-    END`);
+    END`;
+    if (base && db.prepare("SELECT 1 FROM sqlite_master WHERE name='bump_tasks_UPDATE' AND sql LIKE '%AFTER UPDATE ON tasks%'").get())
+      db.exec('SAVEPOINT context_upgrade; DROP TRIGGER IF EXISTS bump_tasks_UPDATE; '+sql+'; RELEASE context_upgrade');
+    else db.exec(sql);
   }
   if (since != null) db.prepare('DELETE FROM tasks WHERE updated < ?').run(since);
+}
+
+// Keep a local cursor even for explicit nulls. A recovered file may be an older
+// archive or a prefix of the live transcript, including same-millisecond events.
+function saveContext(db,old,record,resume,event,requests) {
+  let {contextUsed:used,contextWindow:capacity,contextAt:at=0,contextSeq:seq=0,liveContext:live}=record;
+  let model=record.model ? key([record.model]) : null;
+  const cursor=db.prepare('SELECT * FROM task_context WHERE scope=?').get(old.scope);
+  const post=event?.hook_event_name==='PostModelRequest';
+  const missing=post && (!event.response_id || record.contextRequest===event.response_id || !requests?.some(r=>r.id===event.response_id));
+  if (missing && !live && total(event.token_usage)!=null) {
+    const ts=event.response_id && db.prepare('SELECT ts FROM attempts WHERE turn=? AND request=?')
+      .get(old.scope,key(['response',event.response_id]))?.ts;
+    if (ts || !record.contextReset)
+      live={ts:ts || Date.now(),tokens:total(event.token_usage),model:event.model,window:event.model_context_window};
+  }
+  if ((resume && at<old.updated) || (!seq && model && cursor?.model && model!==cursor.model)) {
+    used=capacity=null;
+    at=live?.ts??Date.now();
+  }
+  const window=count(event?.model_context_window ?? event?.modelContextWindow);
+  if (event?.hook_event_name==='PreModelRequest' && window && old.capacity!==window) {
+    used=null;
+    capacity=window;
+    at=Date.now();
+    seq=(cursor?.seq??0)+1;
+  } else if (capacity===undefined && window) capacity=window;
+  // Hooks and log events have separate clocks. Once a hook has contributed, a
+  // duplicate cannot undo a later compaction even if the log flush was delayed.
+  const hookAt=cursor?.hookAt??0;
+  const fresh=live && live.ts>hookAt && live.ts>=(cursor?.at??0) && (record.contextReset ? live.ts>at : live.ts>=at);
+  if (at<hookAt && !fresh && used!=null && !resume) return;
+  if (cursor && (at<cursor.at || (at===cursor.at && seq<=cursor.seq))) {
+    if (!fresh) return;
+    ({at,seq,model}=cursor);
+    capacity=old.capacity;
+  }
+  if (fresh) {
+    const current=live.model && key([live.model]);
+    if (current && model && current!==model) capacity=null;
+    model=current || model;
+    if (count(live.window)) capacity=live.window;
+    record.contextUsed=used=live.tokens;
+    record.contextWindow=capacity;
+  }
+  if (used===undefined && capacity===undefined && (!model || cursor?.model===model)) return;
+  if (used===undefined) used=capacity!==undefined && old.capacity && capacity!==old.capacity ? null : old.used;
+  if (capacity===undefined) capacity=old.capacity;
+  if (old.used!==used || old.capacity!==capacity)
+    db.prepare('UPDATE tasks SET used=?,capacity=? WHERE scope=?').run(used,capacity,old.scope);
+  db.prepare(`INSERT OR REPLACE INTO task_context VALUES(?,?,?,?,?)`)
+    .run(old.scope,at,seq,Math.max(hookAt,live?.ts??0),model??cursor?.model??null);
 }
 
 function metaFor(db,scope) {
@@ -51,6 +112,19 @@ function segment(row,meta) {
   return part;
 }
 
+function priorSegments(meta,since=Date.now()-retention) {
+  if (!meta.parts?.length || !count(meta.segmentAt)) return;
+  const spans=[];
+  let last=since;
+  for (const p of meta.parts.slice(-63)) {
+    if (p.verified && count(p.started)>=last && count(p.updated)>p.started && p.updated<=meta.segmentAt) {
+      spans.push([p.started,p.updated]);
+      last=p.updated;
+    }
+  }
+  if (spans.length) return spans;
+}
+
 // Old databases can be opened by the uploader before a single v2 hook has run.
 function enrichTask(db,row,stored) {
   if (stored===undefined && row.scope && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_meta'").get())
@@ -61,7 +135,11 @@ function enrichTask(db,row,stored) {
   if (meta.correction && meta.correction.base+meta.correction.added===row.tokens) row.correction=meta.correction;
   row.ended=meta.ended??row.updated;
   for (const name of ['openFrom','closeFrom','source']) if (meta[name]!=null) row[name]=meta[name];
-  if (meta.parts?.length) row.parts=[...meta.parts,segment(row,meta)];
+  if (meta.missing) row.missing=true;
+  if (meta.parts?.length) {
+    row.parts=[...meta.parts,segment(row,meta)];
+    row.priorSegments=priorSegments(meta);
+  }
   enrichShort(db,row,stored?.short);
   return row;
 }
@@ -144,11 +222,45 @@ function claimStop(dir,event,entered) {
   });
 }
 
-function beginPart(old,meta,now) {
-  const previous=segment({...old,opening:old.startOwner===old.owner ? old.startLeft:null,closing:old.endLeft},meta);
-  const parts=[...(meta.parts||[]),previous];
-  const snapshots=[...(meta.snapshots||[]),{ended:meta.live??old.updated,lifetime:meta.lifetime,lifetimeAt:meta.lifetimeAt}];
-  return {parts,snapshots,segmentAt:now,base:old.tokens??0};
+function beginPart(old,meta,now,log) {
+  const parts=[...(meta.parts||[])],snapshots=[...(meta.snapshots||[])];
+  let base=old?.tokens??0;
+  if (old && (old.state!=='active' || !log?.runs?.length)) {
+    const previous=segment({...old,opening:old.startOwner===old.owner ? old.startLeft:null,closing:old.endLeft},meta);
+    if (old.state==='interrupted' && old.owner && meta.live && previous.tokens>0) previous.verified=true;
+    if (old.state==='pending') {
+      previous.pending=true;
+      if (old.owner && !meta.unbound && meta.pendingInterrupt) previous.boundRevision=old.revision;
+      previous.tokens=null;
+    }
+    parts.push(previous);
+    snapshots.push({ended:meta.live??old.updated,lifetime:meta.lifetime,lifetimeAt:meta.lifetimeAt});
+  }
+  // A scan may span multiple interruptions. Keep original samples and append only missing runs.
+  for (const run of log?.runs||[]) {
+    if (run.updated>now) continue;
+    const last=parts.at(-1);
+    if (last && run.started<last.updated) {
+      if (run.verified && last.tokens>0 && run.started===last.started && run.updated===last.updated) last.verified=true;
+      continue;
+    }
+    const known=meta.segmentAt??old?.started;
+    // Keep the start already announced to the hub, even if task_started flushed later.
+    if (old?.state==='active' && known && known<run.updated && (!last || known>=last.updated)) run.started=known;
+    if (old?.state==='active' && old.owner && old.startOwner===old.owner &&
+        run.started<=old.sampled && old.sampled<=run.updated) {
+      Object.assign(run,{opening:old.startLeft,sampled:old.sampled,startReset:old.startReset,openFrom:meta.openFrom});
+    }
+    parts.push(run);
+    snapshots.push({ended:run.updated});
+    base=log.prefix??base;
+  }
+  return {parts,snapshots,segmentAt:now,base};
+}
+
+function newSegment(old,meta,log) {
+  return log.resumedAt>(meta.segmentAt??0) && log.resumedAt<=(Date.now()+300000) &&
+    (!old || log.resumedAt>=old.updated || (old.state==='active' && log.runs?.length));
 }
 
 function closingSample(record,account,now,started) {
@@ -165,6 +277,25 @@ function closingSample(record,account,now,started) {
   return {};
 }
 
+// A replay of an interrupted prefix isn't evidence for the resumed segment.
+function missingEnd(meta,meter) {
+  if (count(meter.tokens)===null) return true;
+  if (meta.segmentAt==null) return false;
+  if (meter.tokens<meta.base || (meter.lastRequest && meter.lastRequest<meta.segmentAt)) return true;
+  return (meter.tokens===meta.base || meter.observed) && (!meter.lastRequest || !!meter.partial);
+}
+
+function markMissing(db,meta,old,state,meter) {
+  const start=meta.segmentAt??old?.started??meter.started??0;
+  if (state==='done' || old?.tokens>(meta.base??0) || (meter.lastRequest && meter.lastRequest>=start) ||
+      (old && db.prepare('SELECT 1 FROM attempts WHERE turn=? AND ts>=? AND tokens IS NULL').get(old.scope,start)))
+    meta.missing=true;
+}
+
+function hiddenPrefix(meta,meter) {
+  return meta.parts?.at(-1)?.pending && (!(meter.lastRequest>=meta.segmentAt) || missingEnd(meta,meter));
+}
+
 // The task, its active evidence and the saved display value share a transaction.
 // Recovery can correct a proven prefix but cannot invent a present-day denominator.
 function saveTurn(db,row,meta,meter,at,fresh,lifetime) {
@@ -177,13 +308,14 @@ function saveTurn(db,row,meta,meter,at,fresh,lifetime) {
     meter.prefixes?.includes(prev.tokens);
   const repair=rank===1 && sameEnd && meter.correction?.base===prev.tokens;
   const withinSnapshot=sameEnd && meter.lastRequest<=(meta.lifetimeAt??prev.ts);
-  const value=fresh ? lifetime : withinSnapshot ? prev.lifetime : null;
+  const delayed=meta.missing && meter.lastRequest && meter.lastRequest<=at;
+  const value=fresh ? lifetime : delayed && meter.lastRequest<=meta.lifetimeAt ? meta.lifetime : withinSnapshot ? prev.lifetime : null;
   const denominator=count(value)>0 && value>=tokens ? value : null;
   let changes=0;
   if (repair || (sameEnd && rank===0 && tokens>prev.tokens)) {
     changes=db.prepare('UPDATE history SET tokens=?,lifetime=?,observed=? WHERE owner=? AND session=? AND turn=?')
       .run(tokens,denominator,rank,...args).changes;
-  } else if (fresh && prev && meta.parts?.length && tokens>=prev.tokens) {
+  } else if ((fresh || delayed) && prev && meta.parts?.length && tokens>=prev.tokens) {
     // A resumed segment has its own lifetime even when it consumed no extra tokens.
     changes=db.prepare('UPDATE history SET ts=?,tokens=?,lifetime=?,observed=? WHERE owner=? AND session=? AND turn=?')
       .run(at,tokens,denominator,rank,...args).changes;
@@ -217,22 +349,26 @@ function track(dir,event,record,account,launch,claim,requests) {
     tasks(db,since);
     if (claim && !db.prepare('DELETE FROM closing WHERE scope=? AND id=?').run(scope,claim.id).changes) return;
     if (ok) ensureLocalHistory(db,since,true);
-    const started=final || post ? (record.startedAt<=now?record.startedAt:null) : now;
+    const started=count(record.startedAt) && record.startedAt<=now ? record.startedAt : final || post ? null : now;
     const added=db.prepare(`INSERT OR IGNORE INTO tasks(scope,session,turn,owner,started,updated,state)
       VALUES(?,?,?,?,?,?,'active')`).run(scope,key([event.session_id]),key([event.turn_id]),owner,started??null,now).changes;
     let tokens=count(record.tokens);
     if (post && tokens===null) tokens=db.prepare('SELECT sum(tokens) n FROM attempts WHERE turn=?').get(scope).n;
-    const used=(post ? total(event.token_usage) : null) ?? count(record.contextUsed);
-    const cap=count(record.contextWindow ?? event.model_context_window);
-    const old=db.prepare('SELECT * FROM tasks WHERE scope=?').get(scope);
+    const old=db.prepare('SELECT t.*,m.revision FROM tasks t LEFT JOIN task_meta m USING(scope) WHERE scope=?').get(scope);
     if (old.owner && owner && old.owner!==owner) return;
     let meta=metaFor(db,scope);
     const progress=tokens!==null && (old.tokens==null || tokens>old.tokens);
     const reopening=!final && !post && old.state==='active' &&
       db.prepare('SELECT 1 FROM closing WHERE scope=?').get(scope);
-    const resume=reopening || (old.state==='interrupted' && (!final ? !post || progress : ok && progress));
+    const continued=newSegment(added?null:old,meta,record) && record.resumedAt<=now;
+    const retry=old.state==='pending' && meta.pendingInterrupt && (name==='UserPromptSubmit' || continued);
+    const logged=old.state==='active' && continued && owner && record.runs?.length;
+    const resume=retry || reopening || logged ||
+      (old.state==='interrupted' && (continued || (!final ? !post || progress : ok && progress && !meta.missing)));
     if (resume) {
-      meta=beginPart(old,meta,now);
+      const from=continued ? record.resumedAt :
+        (post || final) && record.lastRequest>old.updated && record.lastRequest<=now ? record.lastRequest : now;
+      meta=beginPart(added?null:old,meta,from,(ok || logged) && !reopening?record:null);
       db.prepare('UPDATE tasks SET startOwner=NULL,startLeft=NULL,startReset=NULL,sampled=NULL WHERE scope=?').run(scope);
       db.prepare('DELETE FROM closing WHERE scope=?').run(scope);
     }
@@ -251,12 +387,25 @@ function track(dir,event,record,account,launch,claim,requests) {
     const legacy=ok && added && db.prepare('SELECT 1 FROM history WHERE owner=? AND session=? AND turn=?')
       .get(owner,old.session,old.turn);
     const fresh=ok && !legacy && !meta.live && (old.state==='active' || resume || inFlight || firstAfterScan || arrivedHeader);
-    if (ok) {
-      const measured=saveTurn(db,{...old,owner},meta,record,verifiedLater?old.updated:now,fresh,account.lifetime);
+    if (state==='pending' && name==='Interrupt') meta.pendingInterrupt=true;
+    if (state==='pending' && (!owner || account.mismatch || (ownerKey(account) && ownerKey(account)!==owner)))
+      meta.unbound=true;
+    if (ok && missingEnd(meta,record)) {
+      if (fresh || verifiedLater || meta.missing) {
+        markMissing(db,meta,old,state,record);
+        tokens=record.tokens=null;
+      }
+    } else if (ok) {
+      const at=verifiedLater || meta.missing ? old.updated : now;
+      const measured=saveTurn(db,{...old,owner},meta,record,at,fresh,account.lifetime);
       saved=measured.saved;
-      if (saved) tokens=saved.tokens;
+      if (saved) {
+        tokens=saved.tokens;
+        delete meta.missing;
+      }
     }
     if (fresh || resume || old.state==='active') {
+      const hidden=!final && hiddenPrefix(meta,record);
       const week=fresh ? closingSample(record,account,now,meta.segmentAt??old.started) : {};
       if (fresh) {
         meta.live=now;
@@ -267,11 +416,12 @@ function track(dir,event,record,account,launch,claim,requests) {
         meta.closeFrom=week.closeFrom;
         delete meta.sampling;
       }
-      db.prepare(`UPDATE tasks SET owner=coalesce(owner,?),updated=?,state=?,tokens=coalesce(?,tokens),
-        used=coalesce(?,used),capacity=coalesce(?,capacity),endLeft=?,endReset=? WHERE scope=?`)
-        .run(owner,now,state,tokens,used,cap,week.left??null,week.reset??null,scope);
+      const end=state==='pending' && claim?.entered>=old.updated ? claim.entered : now;
+      db.prepare(`UPDATE tasks SET owner=coalesce(owner,?),updated=?,state=?,tokens=?,
+        endLeft=?,endReset=? WHERE scope=?`)
+        .run(owner,end,state,hidden?null:final?tokens:tokens??old.tokens,week.left??null,week.reset??null,scope);
     } else if (verifiedLater) {
-      db.prepare('UPDATE tasks SET state=?,owner=coalesce(owner,?),tokens=coalesce(?,tokens) WHERE scope=?')
+      db.prepare('UPDATE tasks SET state=?,owner=coalesce(owner,?),tokens=? WHERE scope=?')
         .run(state,owner,tokens,scope);
     } else if (ok && old.state==='interrupted' && state==='done') {
       // A matching Stop only confirms the interrupt. It is not another sample.
@@ -279,6 +429,7 @@ function track(dir,event,record,account,launch,claim,requests) {
     } else if (ok && saved && tokens!==old.tokens) {
       db.prepare('UPDATE tasks SET tokens=? WHERE scope=?').run(tokens,scope);
     }
+    if (final || resume || old.state==='active') saveContext(db,old,record,resume,event,requests);
     if (launch && !final && !post && (added || resume || old.state==='active') &&
         !meta.sampling && (resume || !old.sampled) && !(old.tokens>(meta.base??0))) {
       meta.sampling=launchId=randomUUID();
@@ -314,16 +465,16 @@ function restoreShort(db,owner,t,meter,since,corrected=false) {
 
 function restoreTasks(db,since) {
   tasks(db,since);
-  const find=db.prepare('SELECT * FROM tasks WHERE scope=?');
+  const find=db.prepare('SELECT t.*,m.revision FROM tasks t LEFT JOIN task_meta m USING(scope) WHERE scope=?');
   // Replaying an unchanged base row would fire the revision trigger for a short-only log append.
-  const insert=db.prepare(`INSERT INTO tasks(scope,session,turn,owner,started,updated,state,tokens,used,capacity,endLeft,endReset)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET
-    owner=excluded.owner,used=coalesce(excluded.used,tasks.used),capacity=coalesce(excluded.capacity,tasks.capacity),
-    tokens=coalesce(excluded.tokens,tasks.tokens),endLeft=excluded.endLeft,endReset=excluded.endReset,
+  const insert=db.prepare(`INSERT INTO tasks(scope,session,turn,owner,started,updated,state,tokens,endLeft,endReset)
+    VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope) DO UPDATE SET
+    owner=excluded.owner,
+    tokens=excluded.tokens,endLeft=excluded.endLeft,endReset=excluded.endReset,
     updated=excluded.updated,state=excluded.state,started=coalesce(tasks.started,excluded.started)
-    WHERE (tasks.owner,tasks.updated,tasks.state,tasks.started,tasks.used,tasks.capacity,tasks.tokens,tasks.endLeft,tasks.endReset)
+    WHERE (tasks.owner,tasks.updated,tasks.state,tasks.started,tasks.tokens,tasks.endLeft,tasks.endReset)
     IS NOT (excluded.owner,excluded.updated,excluded.state,coalesce(tasks.started,excluded.started),
-      coalesce(excluded.used,tasks.used),coalesce(excluded.capacity,tasks.capacity),coalesce(excluded.tokens,tasks.tokens),
+      excluded.tokens,
       excluded.endLeft,excluded.endReset)`);
   return (owner,t,ts,meter,state)=>{
     const scope=turnKey(t.event), old=find.get(scope);
@@ -332,13 +483,21 @@ function restoreTasks(db,since) {
     let meta=metaFor(db,scope);
     let {tokens}=meter;
     const completed=state==='done'||state==='interrupted';
-    const resume=old?.state==='interrupted' && tokens>old.tokens && ts>=old.updated;
-    if (resume) meta=beginPart(old,meta,t.resumedAt??t.ts);
+    const continued=newSegment(old,meta,t);
+    const resume=(old?.state==='interrupted' && (continued || (!meta.missing && tokens>old.tokens && ts>=old.updated))) ||
+      (continued && ((old?.state==='pending' && meta.pendingInterrupt) || ((!old || old.state==='active') && t.runs?.length)));
+    if (resume) meta=beginPart(old,meta,t.resumedAt??t.ts,t);
+    const hidden=state==='active' && hiddenPrefix(meta,meter);
     let changes=0;
-    if (state!=='active' && tokens!=null) {
-      const result=saveTurn(db,row,meta,meter,ts,false);
+    const missing=missingEnd(meta,meter);
+    if (completed && missing && (resume || !old || (old.state==='active' && ts>=old.updated) || old.state==='pending' || meta.missing)) {
+      markMissing(db,meta,old,state,meter);
+      tokens=null;
+    } else if (state!=='active' && !missing && (!meta.missing || completed)) {
+      const result=saveTurn(db,row,meta,meter,meta.missing?old.updated:ts,false);
       changes=result.changes;
       t.saved=!!result.saved;
+      if (t.saved) delete meta.missing;
       tokens=result.saved?.tokens??tokens;
     }
     // Full-file recovery may win the race with Stop. It is never a live observation.
@@ -352,7 +511,7 @@ function restoreTasks(db,since) {
                (ts>=old.updated && !(state==='active' && tokens<old.tokens))) {
       const week=completed && t.week && t.weekAt>=meter.lastRequest && meter.lastRequest &&
         t.weekAt>= (meta.segmentAt??old?.started??0) && t.weekAt<=ts ? t.week : null;
-      insert.run(scope,row.session,row.turn,owner,t.started??null,ts,state,tokens??null,t.used??null,t.window??null,
+      insert.run(scope,row.session,row.turn,owner,t.started??null,ts,state,hidden?null:tokens??(completed?null:old?.tokens??null),
         week?.left??null,week?.reset??null);
       if (resume) db.prepare('UPDATE tasks SET startOwner=NULL,startLeft=NULL,startReset=NULL,sampled=NULL WHERE scope=?').run(scope);
       if (completed) {
@@ -362,7 +521,13 @@ function restoreTasks(db,since) {
         meta.source=week ? 'log' : undefined;
       }
     }
-    if (old || find.get(scope)) saveMeta(db,scope,meta);
+    const stored=old || find.get(scope);
+    if (stored) {
+      if (!old || resume || ts>=old.updated || meter.contextAt>=old.updated ||
+          (completed && (changes || meter.tokens===old.tokens && (t.contextReset || t.sessionFallback))))
+        saveContext(db,stored,meter,resume);
+      saveMeta(db,scope,meta);
+    }
     restoreShort(db,owner,t,meter,since,changes && old && tokens!==old.tokens && !resume);
     return changes;
   };
@@ -377,4 +542,4 @@ async function background() {
   if (cfg) await sync(dir,account,{background:true,cfg});
 }
 if (require.main===module) background().catch(e=>issue(defaultDir(),'quota-start',e));
-module.exports={quota,tasks,track,claimStop,launchSample,sample,restoreTasks,restoreShort,enrichTask,observeShort};
+module.exports={quota,tasks,track,claimStop,launchSample,sample,restoreTasks,restoreShort,enrichTask,observeShort,priorSegments};

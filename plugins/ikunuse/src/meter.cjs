@@ -250,6 +250,78 @@ function readLines(path, trace, headerOnly) {
   } finally { closeSync(fd); }
 }
 
+function consistentIds(p) {
+  return ['session','thread','turn','agent','response'].every(field=>{
+    const a=p[field+'_id'],b=p[field+'Id'];
+    return (a==null || b==null || a===b) && (a==null && b==null ||
+      typeof (a??b)==='string' && !!(a??b).trim());
+  });
+}
+
+const childHeader=p=>!!(p.source?.subagent || p.agent_id || p.agentId);
+
+function headerThread(p) {
+  const thread=p.id ?? p.thread_id ?? p.threadId ?? p.session_id ?? p.sessionId;
+  const session=p.session_id ?? p.sessionId;
+  if (!consistentIds(p) || typeof thread!=='string' || !thread.trim() ||
+      (p.thread_id ?? p.threadId ?? thread)!==thread ||
+      (!childHeader(p) && session!=null && session!==thread)) return null;
+  return thread;
+}
+
+// A session alone identifies a request only inside its verified primary header.
+// A child can name its parent session separately, but must supply its own thread.
+function matchesThread(p,thread,request,identity,child,foreign,agent) {
+  const tid=p.thread_id ?? p.threadId, session=p.session_id ?? p.sessionId;
+  const source=p.agent_id ?? p.agentId;
+  if (!consistentIds(p) || (source!=null && source!==agent) || (p.source?.subagent && !child)) return false;
+  if (tid!=null && tid!==thread || session!=null && session!==thread && !(child && tid===thread)) return false;
+  if (foreign && tid!==thread) return false;
+  if (!request || tid===thread) return true;
+  return !child && session===thread && !!identity.userId && !!identity.accountId &&
+    !identity.identityConflict && (!identity.provider || identity.provider==='openai');
+}
+
+// An absent property means unobserved. Null explicitly invalidates the stored value.
+// Ignore duplicate response IDs before calling this, including after compaction.
+function observeContext(target,kind,p,at,resumed=false) {
+  const snapshot=kind==='token_count', request=kind==='token_usage_record';
+  const info=snapshot ? p.info : p;
+  const size=count(info?.model_context_window ?? info?.modelContextWindow);
+  if (kind!=='hook' && count(at)!=null && target.contextAt>at) return size;
+  const model=p.model || info?.model;
+  const switched=model && target.model && model!==target.model;
+  const compacted=kind==='compacted' || kind==='context_compacted';
+  const newSize=size && target.contextWindow!==size;
+  const resized=newSize && target.contextWindow;
+  const last=snapshot && (info?.last_token_usage ?? info?.lastTokenUsage);
+  if (kind==='task_started' && target.contextUsed!==undefined) resumed=true;
+  if (resumed || switched || compacted || resized) {
+    target.contextReset=true;
+    target.contextUsed=null;
+    if (resumed || switched) target.contextWindow=null;
+  }
+  if (model) target.model=model;
+  if (size) target.contextWindow=size;
+  if (request || last) target.contextUsed=total(request ? p.usage : last);
+  if (resumed || switched || compacted || newSize || request || last) {
+    target.contextRequest=request && target.contextUsed==null ? p.response_id ?? p.responseId : undefined;
+    target.contextAt=count(at)??target.contextAt;
+    target.contextSeq=(target.contextSeq??0)+1;
+  }
+  return size;
+}
+
+// Keep the verified log boundaries even if several resumptions happened offline.
+function archiveRun(t,requests,end) {
+  const started=t.resumedAt??t.startedAt??t.started;
+  if (!started || !(end>started) || t.runs?.length>=63) return;
+  const prior=measureRequests(requests,end);
+  const tokens=count(prior.tokens-(t.prefix??0));
+  (t.runs??=[]).push({started,updated:end,ended:end,tokens,verified:tokens>0 && !prior.partial});
+  t.prefix=prior.tokens;
+}
+
 // Only accept a host-supplied aggregate keyed by BOTH thread and turn.
 // Never difference consecutive account snapshots, nor reuse the preceding turn.
 async function transcript(event, trace, headerOnly=false) {
@@ -258,8 +330,10 @@ async function transcript(event, trace, headerOnly=false) {
   const { logShort, beforeResponse } = require('./short-samples.cjs');
   const result = {};
   const requests=[],responses=new Set();
-  let active, primary = false, foreign = false, segment=0, closedAt;
+  let active, primary = false, foreign = false, segment=0, closedAt,aborted;
+  let agent=event.agent_id??event.agentId;
   const thread = event.thread_id || event.session_id;
+  if (!consistentIds(event)) return {mismatch:true};
   for (const line of readLines(path,trace,headerOnly)) {
     if (line === null) { result.headerTooLarge = true; continue; }
     if (!/token_usage_record|session_meta|task_started|task_complete|turn_aborted|token_count|turn_context|compacted/.test(line)) continue;
@@ -269,11 +343,16 @@ async function transcript(event, trace, headerOnly=false) {
     if (!p) continue;
     if (entry.type === 'session_meta') {
       if (result.headerTooLarge) continue;
-      foreign = (p.id || p.session_id || p.sessionId) !== thread;
+      const id=headerThread(p);
+      if (!id) return {mismatch:true};
+      foreign = id !== thread;
       if (foreign && !primary) return { mismatch: true };
       if (foreign) { active = null; continue; }
       primary = true;
-      if (p.source?.subagent) result.child=true;
+      if (childHeader(p)) result.child=true;
+      const idAgent=p.agent_id??p.agentId;
+      if (idAgent && agent && agent!=='subagent' && agent!==idAgent) return {mismatch:true};
+      if (idAgent) agent=idAgent;
       mergeIdentity(result, [p.creator_user_id,p.creatorUserId], [p.creator_account_id,p.creatorAccountId]);
       for (const provider of [p.model_provider,p.modelProvider]) {
         if (!provider) continue;
@@ -282,7 +361,6 @@ async function transcript(event, trace, headerOnly=false) {
       }
     }
     const turnId = p.turn_id ?? p.turnId;
-    const threadId = p.thread_id ?? p.threadId ?? p.session_id ?? p.sessionId;
     const started = entry.type === 'event_msg' && p.type === 'task_started';
     const closed=entry.type==='event_msg' && (p.type==='task_complete'||p.type==='turn_aborted');
     const request = entry.type === 'token_usage_record';
@@ -290,17 +368,16 @@ async function transcript(event, trace, headerOnly=false) {
     const compacted = entry.type === 'compacted' || (entry.type === 'event_msg' && p.type === 'context_compacted');
     if (!request && !started && !closed && !snapshot && !compacted && entry.type !== 'turn_context') continue;
     // Anonymous snapshots belong to the last explicitly identified thread and turn.
-    const agent = p.agent_id ?? p.agentId;
-    if (((request || threadId != null) && threadId !== thread) || (agent != null && agent !== event.agent_id)) {
+    if (!matchesThread(p,thread,request,result,result.child || agent || thread!==event.session_id,foreign,agent)) {
       active = null;
       continue;
     }
-    if (foreign && (p.thread_id ?? p.threadId) !== thread) continue;
     foreign = false;
     if (turnId != null || request || started || entry.type === 'turn_context') active = turnId;
     if (active !== event.turn_id) continue;
-    if (closed) {closedAt=count(Date.parse(entry.timestamp));continue;}
+    if (closed) {closedAt=count(Date.parse(entry.timestamp));aborted=p.type==='turn_aborted';continue;}
     if (started) {
+      if (aborted && closedAt) archiveRun(result,requests,closedAt);
       segment++;
       result.startedAt??=count(Date.parse(entry.timestamp));
       if (segment>1) result.resumedAt=count(Date.parse(entry.timestamp));
@@ -309,8 +386,10 @@ async function transcript(event, trace, headerOnly=false) {
       delete result.shortLog;
     }
 
-    const info = snapshot ? p.info : p;
-    const size = count(info?.model_context_window ?? info?.modelContextWindow);
+    const at=Date.parse(entry.timestamp), response=p.response_id ?? p.responseId;
+    const replay=request && response && responses.has(response);
+    const kind=entry.type==='event_msg' ? p.type : entry.type;
+    const size=replay ? null : observeContext(result,kind,p,at,started && segment>1);
     if (trace) {
       if (started || entry.type === 'turn_context') {
         if (started) trace.partial = false;
@@ -321,35 +400,21 @@ async function transcript(event, trace, headerOnly=false) {
       }
       if (size) trace.initialWindow ??= size;
     }
-    if (started || (p.model && result.model && p.model !== result.model)) {
-      result.contextWindow = null;
-      result.contextUsed = null;
-    }
-    if (p.model) result.model = p.model;
-    if (compacted) {
-      result.contextUsed = null;
-      continue;
-    }
-    if (size) {
-      if (result.contextWindow && result.contextWindow !== size) result.contextUsed = null;
-      result.contextWindow = size;
-    }
     // A single request measures the live context. Turn and thread totals count repeated inputs.
     if (request) {
-      result.contextUsed = total(p.usage);
       // Even a same-millisecond prior snapshot precedes this response in the log.
-      result.limitsAt=null;
-      const row={model:p.model,id:p.response_id ?? p.responseId,usage:p.usage,ts:Date.parse(entry.timestamp),
+      const row={model:p.model,id:response,usage:p.usage,ts:at,
         effort:p.effort ?? trace?.effort,window:size || result.contextWindow,segment,
         aggregate:total(p.turn_token_usage ?? p.turnTokenUsage),thread:total(p.thread_token_usage ?? p.threadTokenUsage)};
-      if (!row.id || !responses.has(row.id)) beforeResponse(result,row.ts);
+      if (!replay) {
+        result.limitsAt=null;
+        beforeResponse(result,row.ts);
+      }
       if (row.id) responses.add(row.id);
       requests.push(row);
       trace?.requests.push(row);
     }
     if (snapshot) {
-      const last = info?.last_token_usage ?? info?.lastTokenUsage;
-      if (last) result.contextUsed = total(last);
       if (p.rate_limits || p.rateLimits) {
         result.limits = p.rate_limits ?? p.rateLimits;
         result.limitsAt=count(Date.parse(entry.timestamp));
@@ -358,11 +423,10 @@ async function transcript(event, trace, headerOnly=false) {
       }
     }
   }
-  if (event.model && result.model && event.model !== result.model) {
-    result.contextWindow = null;
-    result.contextUsed = null;
-  }
-  result.model = event.model || result.model;
+  // A Post hook may cover a newer unflushed response. Compare its model only
+  // when accepting that response, without making its own sample look stale.
+  if (event.model && event.hook_event_name!=='PostModelRequest')
+    observeContext(result,'hook',{model:event.model},Date.now());
   if (closedAt) result.closedAt=closedAt;
   Object.assign(result,measureRequests(requests,closedAt,trace?.partial));
   return result;
@@ -375,4 +439,5 @@ function selectMeter(record, local) {
 }
 
 module.exports = { count, percent, total, attempts, ensureAttempts, measureRequests, transcript, selectMeter, defaultDir, history, ensureLocalHistory,readSaved,
+  consistentIds, childHeader, headerThread, matchesThread, observeContext, archiveRun,
   key, turnKey, ownerKey, withDb, ensureHistory, mergeTurn, retention, retentionDays, cutoff, issue };

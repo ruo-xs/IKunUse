@@ -1,6 +1,6 @@
 services:
   hub:
-    image: ikunuse-hub:2.1.1
+    image: ikunuse-hub:2.2.0
     build:
       context: ..
       dockerfile: deploy/Dockerfile

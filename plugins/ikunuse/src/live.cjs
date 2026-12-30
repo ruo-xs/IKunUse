@@ -2,7 +2,7 @@
 const { ownerKey,percent,issue,retention }=require('./meter.cjs');
 const { pairing,device,sync,supportsShort }=require('./sync.cjs');
 
-function currentShort(value) {
+function currentBalance(value) {
   const {left,reset}=value||{};
   if (Number.isFinite(left) && left>=0 && left<=100 &&
       (reset==null || (Number.isSafeInteger(reset) && Number.isSafeInteger(reset*1000) && reset>Date.now()/1000)))
@@ -13,19 +13,30 @@ function frame(owner,client,view,shortEnabled=true) {
   const now=Date.now();
   const rows=view.rows.filter(r=>{
     const ts=r.updated??r.ts;
-    return ts>=now-retention && ts<=now+300000;
+    return !r.baseIgnored && ts>=now-retention && ts<=now+300000;
   });
   const active=rows.filter(r=>r.state==='active');
   const recent=rows.filter(r=>r.state==='done' || r.state==='interrupted').slice(0,5);
-  const tasks=[...active,...recent].slice(0,64).map(r=>{
+  const week=currentBalance(view.week);
+  const short=shortEnabled?currentBalance(view.short):undefined;
+  const tasks=[],msg={owner,device:client,left:week?.left??null,weekReset:week?.reset??undefined,tasks,short};
+  let bytes=Buffer.byteLength(JSON.stringify(msg));
+  for(const r of [...active,...recent].slice(0,64)){
     const ts=r.updated??r.ts, start=r.segmentStarted??r.started;
-    return {session:r.session,turn:r.turn,state:r.state,ts,tokens:r.tokens??null,
+    const task={session:r.session,turn:r.turn,state:r.state,ts,tokens:r.tokens??null,
       revision:r.revision??0,started:start>=now-retention && start<=ts && ts-start<=retention?start:null,
       used:r.used??null,capacity:r.capacity??null};
-  });
-  const left=view.week?.reset<=now/1000 ? null : view.week?.left??null;
-  const short=shortEnabled?currentShort(view.short):undefined;
-  return JSON.stringify({owner,device:client,left,tasks,short});
+    if (task.started && r.priorSegments) {
+      task.priorSegments=r.priorSegments;
+      if (r.segmentCount>r.priorSegments.length+1) task.priorIncomplete=true;
+    }
+    if (r.missing && r.state==='interrupted') task.missing=true;
+    const size=Buffer.byteLength(JSON.stringify(task))+Number(tasks.length>0);
+    if (bytes+size>32768) continue; // HTTPS carries whole entries that do not fit.
+    tasks.push(task);
+    bytes+=size;
+  }
+  return JSON.stringify(msg);
 }
 
 // A revision is local to a device. An authoritative counter can decrease.
@@ -75,7 +86,9 @@ function overview(local,ledger,live,account,waiting=new Map()) {
         Object.assign(old,{state:r.state,started:r.started,used:r.used,capacity:r.capacity});
       }
     }
-    return {...d,local:d.id===local,online:!!peer,left:peer?.left,short:currentShort(peer?.short),active,
+    const week=currentBalance({left:peer?.left,reset:peer?.weekReset});
+    return {...d,local:d.id===local,online:!!peer,left:week?.left??null,weekReset:week?.reset??undefined,
+      short:currentBalance(peer?.short),active,
       rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
   });
   // A lost connection has no known end time. Preserve it until upload or expiry.
@@ -98,6 +111,7 @@ function createLive(dir,emit) {
     socket=null;
     old?.terminate();
     ledger=lastFrame=null;
+    account=client=latest=undefined;
     if (!temporary) {identity=null;waiting.clear();}
     retry=flushAt=sent=0;
     delay=2000;

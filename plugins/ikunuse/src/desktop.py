@@ -1,7 +1,8 @@
 """IKunUse desktop. All usage data comes from the local, account-filtered Node worker."""
 import json
+import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QProcess, QSettings, QTimer
@@ -89,6 +90,8 @@ def estimate(s):
     return prefix+amount+'%'
 
 def weekly_estimate(row):
+    if row.get('baseIgnored'): return '本机估算未采纳'
+    if row.get('missing'): return '待结算'
     if row.get('upgradeRequired'): return '需升级同步服务'
     if row.get('waiting'): return '待结算'
     return estimate(row.get('allocation'))
@@ -104,6 +107,8 @@ def missing_samples(opening,closing,start,end):
 
 def short_estimate(r,data,detail=False):
     if not r: return '—'
+    if r.get('baseIgnored'): return '本机估算未采纳'
+    if r.get('missing'): return '待结算'
     net=data.get('network') or {}
     if net and net.get('status')!='online':
         return '同步离线' if net.get('status')=='offline' else '等待同步'
@@ -142,7 +147,7 @@ def attach_allocations(data,short):
     ledger=(net or data).get('fiveHour' if short else 'weekly')
     if not ledger: return data
     pending=list(ledger.get('pending',[]))
-    local_pending=short and not net and 'pending' in ledger
+    local_pending=not net and 'pending' in ledger
     stale=set()
     cutoff=int(datetime.now().timestamp()*1000)-7*86400000
     if short:
@@ -152,10 +157,11 @@ def attach_allocations(data,short):
                 pending.extend((r.get('started') or r['ts'],None) for r in d['rows']
                                if r['state']=='active' and r['ts']>=cutoff)
     for r in data['rows']:
-        if r['ts']<cutoff: continue
+        if r['ts']<cutoff or r.get('baseIgnored'): continue
         start=r.get('segmentStarted') or r.get('started') or r['ts']
-        if r['state'] in ('active',*UNSETTLED):
-            if not local_pending: pending.append((start,r['ts'] if r['state']=='pending' else None))
+        if r['state'] in ('active',*UNSETTLED) or r.get('missing'):
+            if not local_pending:
+                pending.append((start,r['ts'] if r['state']=='pending' or r.get('missing') else None))
         elif short and r.get('shortPending'):
             pending.extend(r.get('segments') or [(r.get('started') or start,r['ts'])])
         elif net and r['state'] in ('done','interrupted') and r.get('tokens') is not None:
@@ -167,10 +173,11 @@ def attach_allocations(data,short):
             else:
                 newer=r.get('updated',0)>s['end']
             if newer:
-                spans=r.get('segments') if short else None
+                spans=r.get('segments')
                 pending.extend(spans or [(r.get('started') or s.get('start') or 0,r['ts'])])
                 stale.add(r['session']+r['turn'])
     def attach(r,device):
+        if r.get('baseIgnored') or r.get('missing'): return r
         key=r['session']+r['turn']
         if short and key in stale and device==ledger.get('local'): return dict(r,shortWaiting=True)
         s=ledger['shares'].get(key)
@@ -221,11 +228,13 @@ def context(r):
 
 def current_balance(data,key):
     balance=data.get(key)
+    if key=='week' and 'left' in data:
+        balance=dict(left=data['left'],reset=data.get('weekReset'))
     if not isinstance(balance,dict): return {}
     left=balance.get('left')
     if type(left) not in (int,float) or not 0<=left<=100: return {}
     reset=balance.get('reset')
-    if reset is not None and (type(reset) not in (int,float) or not datetime.now().timestamp()<reset<float('inf')): return {}
+    if reset is not None and (type(reset) not in (int,float) or not datetime.now().timestamp()<reset<2**53/1000): return {}
     return balance
 
 def quota_keys(data,rows=()):
@@ -262,6 +271,8 @@ def session_tip(data,key):
     return '<qt>'+((escape(name)+'<br>') if name else '')+'会话编号 '+escape(key[:8])+'</qt>'
 
 def task_status(r):
+    if r.get('baseIgnored'): return '本机估算未采纳'
+    if r.get('missing'): return '待结算'
     if r['state']=='synced': return '已同步' if not r.get('observed') else '同步估算'
     if r['state']=='done' and r.get('observed'): return '已估算' if r['observed']==1 else '部分记录'
     return STATES[r['state']]
@@ -747,7 +758,7 @@ class Quota(QWidget):
         size=26
         while size>14 and QFontMetrics(font(size,True,True)).horizontalAdvance(amount)>split-25: size-=1
         text(p,20,37,split-25,35,amount,size,INK,True,num=True)
-        pending=sum(r['state'] in UNSETTLED for r in self.history.rows)
+        pending=sum(r['state'] in UNSETTLED or bool(r.get('missing')) for r in self.history.rows)
         text(p,21,71,split-25,19,f'共 {len(self.history.rows)} 轮 · {len(tokens)} 轮计入'+(f' · {pending} 轮未结算' if pending else ''),11,MUTED)
         width=(w-split)/len(self.meters)
         pad=13 if width<225 else 24
@@ -937,6 +948,18 @@ class History(QWidget):
         self.raise_()
         self.activateWindow()
 
+    def reset_selection(self):
+        self.source.hidePopup()
+        self.source.blockSignals(True)
+        self.source.setCurrentIndex(0)
+        self.source.blockSignals(False)
+        self.search.blockSignals(True)
+        self.search.setText('')  # Discard the previous account's undo history too.
+        self.search.blockSignals(False)
+        self.current=None
+        self.rows=[]
+        self.periods_button.setChecked(False)
+
     def redraw(self):
         d=self.app.data
         self.stamp.setText(d.get('error') or (when(d['checked'],'%H:%M:%S')+' 额度更新' if d.get('checked') else '正在读取额度'))
@@ -1022,7 +1045,7 @@ class History(QWidget):
         keys=quota_keys(d,rows)
         show_short,show_week='short' in keys,'week' in keys
         if self.remote:
-            remote=dict(quotaLayout=d.get('quotaLayout'),short=self.remote.get('short'),week=dict(left=self.remote.get('left')))
+            remote=dict(self.remote,quotaLayout=d.get('quotaLayout'))
             snapshots=[('5 小时 ' if key=='short' else '周 ')+pct(balance.get('left'))
                        for key,_,balance,_ in quotas(remote)]
             self.period.setText('该设备剩余快照  '+'  ·  '.join(snapshots))
@@ -1113,6 +1136,8 @@ class History(QWidget):
         if net.get('upgradeRequired'):
             note='请将同步服务升级到 2.0.0，以使用新版周额度分摊。'
         if r.get('waiting'): note='有重叠任务仍在运行或等待同步，暂不分摊。'
+        if r.get('missing'): note='缺少本段的最终用量，等待补采。'
+        if r.get('baseIgnored'): note='同步服务已保留可信度更高的用量，本机估算未采纳。'
         if r.get('allocation'):
             if r['allocation'].get('average'):
                 note='请求进度不完整，已按运行段内均速估算。'
@@ -1125,13 +1150,20 @@ class History(QWidget):
         self.note.setText(summary+previous+'\n'+note)
 
 class Desktop:
+    retry_delays=(1000,2000,4000,8000,16000)
+
     def __init__(self):
         self.sessions={}
         self.data={}
         self.worker=QProcess()
         self.worker.readyReadStandardOutput.connect(self.receive)
-        self.worker.errorOccurred.connect(self.offline)
-        self.worker.finished.connect(self.offline)
+        self.worker.errorOccurred.connect(lambda error:self.offline(error.name.upper()))
+        self.worker.finished.connect(lambda code:self.offline('EXIT/'+str(code)))
+        self.failed=False
+        self.failures=0
+        self.retry=QTimer()
+        self.retry.setSingleShot(True)
+        self.retry.timeout.connect(self.restart)
         self.floating=Floating(self)
         self.history=History(self)
         self.buffer=bytearray()
@@ -1146,44 +1178,80 @@ class Desktop:
         self.floating.raise_()
 
     def refresh(self):
+        self.retry.stop()
         if self.worker.state()==QProcess.NotRunning:
             self.buffer.clear()
+            self.failed=False
             self.worker.start('node',['--no-warnings',str(Path(__file__).with_name('dashboard.cjs'))])
         else: self.worker.write(b'refresh\n')
 
+    def visible(self):
+        return self.floating.isVisible() or self.history.isVisible()
+
+    def restart(self):
+        if self.visible() and self.worker.state()==QProcess.NotRunning: self.refresh()
+
     def receive(self):
         self.buffer.extend(self.worker.readAllStandardOutput().data())
+        if self.failed:
+            self.buffer.clear()
+            return
         while b'\n' in self.buffer:
             line,_,self.buffer=self.buffer.partition(b'\n')
-            self.render(json.loads(line))
+            data=json.loads(line)
+            self.render(data)
+            if not data.get('error'): self.failures=0
 
-    def offline(self):
+    def offline(self,reason):
+        # A crashed QProcess can report both errorOccurred and finished.
+        if self.failed: return
+        self.failed=True
+        self.buffer.clear()
+        if self.worker.state()!=QProcess.NotRunning: self.worker.kill()
         self.render({'error':'连接中断，点击刷新','rows':[]})
+        try:
+            folder=Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex')/'ikunuse'
+            folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+            with (folder/'errors.log').open('a',encoding='utf-8') as log:
+                log.write(datetime.now(timezone.utc).isoformat()+' desktop-worker '+reason+'\n')
+        except OSError: pass
+        if self.visible() and self.failures<len(self.retry_delays):
+            self.retry.start(self.retry_delays[self.failures])
+            self.failures+=1
 
     def render(self,data):
+        boundary=data.get('error') or self.data.get('accountGeneration')!=data.get('accountGeneration')
         data=attributed(data)
         sessions=group(data['rows'])
         changed=self.sessions.keys()!=sessions.keys() or self.data.get('sessionNames')!=data.get('sessionNames')
         self.data=data
         self.sessions=sessions
-        if changed:
+        if boundary:
+            self.floating.fixed=None
+            self.history.reset_selection()
+        if boundary or changed:
             self.floating.session_menu.close()
+            self.floating.session_menu.clear()
             QToolTip.hideText()
-            if not self.history.isVisible() and self.history.sessions: self.history.redraw()
+            if not self.history.isVisible() and (boundary or self.history.sessions): self.history.redraw()
         self.redraw()
 
     def redraw(self):
         # A quiet worker may not send another frame until well after a reset.
         self.expiry.stop()
         now=datetime.now().timestamp()
-        balances=[current_balance(self.data,k) for k in ('short','week')]
-        balances.extend(current_balance(d,'short') for d in (self.data.get('network') or {}).get('devices',[]))
+        devices=(self.data.get('network') or {}).get('devices',[])
+        balances=[current_balance(d,k) for d in (self.data,*devices) for k in ('short','week')]
         resets=[b['reset'] for b in balances if b.get('reset')]
         if resets: self.expiry.start(min(2147483647,int((min(resets)-now)*1000)+1))
         self.floating.redraw()
         if self.history.isVisible(): self.history.redraw()
 
     def shutdown(self):
+        self.retry.stop()
+        self.expiry.stop()
+        self.failed=True
+        self.buffer.clear()
         if self.worker.state()!=QProcess.NotRunning:
             self.worker.blockSignals(True)
             self.worker.closeWriteChannel()
@@ -1191,11 +1259,9 @@ class Desktop:
                 self.worker.kill()
                 self.worker.waitForFinished(500)
             self.worker.blockSignals(False)
-        if self.data:
-            self.render({'rows':[]})
-            self.history.redraw()
+        if self.data or self.history.search.text():
+            self.render({'rows':[],'error':'连接已关闭'})
             self.data.clear()
-            self.floating.fixed=None
 
 def create_app():
     app=QApplication(sys.argv)
@@ -1225,6 +1291,7 @@ if __name__=='__main__':
             if not follow.primary: sys.exit(0)
     app=create_app()
     desktop=Desktop()
+    app.lastWindowClosed.connect(desktop.shutdown)
     app.aboutToQuit.connect(desktop.shutdown)
     if follow:
         app.setQuitOnLastWindowClosed(False)

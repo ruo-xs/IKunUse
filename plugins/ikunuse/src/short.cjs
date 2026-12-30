@@ -1,6 +1,6 @@
 'use strict';
 const {count,retention}=require('./meter.cjs');
-const {allocate,validPart,consumed,maxPoints,maxParts}=require('./weekly.cjs');
+const {allocate,validPart,consumed,maxPoints,maxParts,missingRanges}=require('./weekly.cjs');
 
 const duration=300*60000;
 const fields=(v,names)=>v && typeof v==='object' && !Array.isArray(v) &&
@@ -137,9 +137,7 @@ function allocateShort(rows) {
     const id=session+turn;
     if (!short || !validShort(short,{tokens,observed:row.observed})) {
       if (row.observed!==0 || tokens!==0) {
-        const earlier=row.segments?.slice(0,-1)??[];
-        for (const [from,ts] of earlier) pieces.push({from,ts,observed:2});
-        pieces.push({from:row.segments?.at(-1)?.[0]??row.from??row.ts,ts:row.ts,observed:2});
+        for (const [from,ts] of missingRanges(row)) pieces.push({from,ts,observed:2});
       }
       continue;
     }

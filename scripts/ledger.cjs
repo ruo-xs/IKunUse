@@ -1,7 +1,7 @@
 'use strict';
 const {retention,count,key}=require('../plugins/ikunuse/src/meter.cjs');
 const {validCorrection,hex}=require('../plugins/ikunuse/src/sync.cjs');
-const {validWindow}=require('../plugins/ikunuse/src/weekly.cjs');
+const {validWindow,validSegments}=require('../plugins/ikunuse/src/weekly.cjs');
 const {validShort}=require('../plugins/ikunuse/src/short.cjs');
 
 const only=(v,names)=>Object.keys(v).every(k=>names.includes(k));
@@ -30,8 +30,14 @@ function createLedger(db,now){
     'CREATE TABLE IF NOT EXISTS short_reports (owner TEXT,session TEXT,turn TEXT,device TEXT,revision INTEGER,tokens INTEGER,shortRevision INTEGER,data TEXT,'+
     'PRIMARY KEY(owner,session,turn,device), FOREIGN KEY(owner,session,turn) REFERENCES history(owner,session,turn) ON DELETE CASCADE);'+
     'CREATE TABLE IF NOT EXISTS activity (owner TEXT,session TEXT,turn TEXT,device TEXT,revision INTEGER,ts INTEGER,started INTEGER,phase INTEGER,'+
-    'PRIMARY KEY(owner,session,turn,device))');
+    'PRIMARY KEY(owner,session,turn,device));'+
+    'CREATE TABLE IF NOT EXISTS run_lists (owner TEXT,session TEXT,turn TEXT,device TEXT,revision INTEGER,ts INTEGER,started INTEGER,parts TEXT,'+
+    'PRIMARY KEY(owner,session,turn,device));'+
+    'CREATE TABLE IF NOT EXISTS segments (owner TEXT,session TEXT,turn TEXT,device TEXT,started INTEGER,ts INTEGER,revision INTEGER,kind TEXT,seen INTEGER,'+
+    'PRIMARY KEY(owner,session,turn,device,started))');
   db.prepare('DELETE FROM activity WHERE ts<?').run(now-retention);
+  db.prepare('DELETE FROM segments WHERE ts<?').run(now-retention);
+  db.prepare('DELETE FROM run_lists WHERE ts<?').run(now-retention);
 }
 
 // Compare evidence, never the unrelated revision counters of two mirrors.
@@ -58,7 +64,7 @@ function betterShort(a,b){
 
 function shortWriter(db,owner,device,now){
   const where=' WHERE owner=? AND session=? AND turn=? AND device=?';
-  const report=db.prepare('SELECT r.data,a.revision,a.phase FROM reports r JOIN activity a USING(owner,session,turn,device)'+where+' AND r.version=2');
+  const report=db.prepare('SELECT r.data,a.phase FROM reports r JOIN activity a USING(owner,session,turn,device)'+where+' AND r.version=2');
   const prior=db.prepare('SELECT revision,tokens,shortRevision,data FROM short_reports'+where);
   const put=db.prepare('INSERT OR REPLACE INTO short_reports VALUES(?,?,?,?,?,?,?,?)');
   return ({session,turn,revision,tokens,shortRevision,short})=>{
@@ -66,7 +72,7 @@ function shortWriter(db,owner,device,now){
     const base=accepted && JSON.parse(accepted.data);
     if (short?.runs.at(-1).end>now+300000) return 'future';
     if (short?.runs[0].start<now-retention) return 'expired';
-    if (!base || accepted.phase!==SETTLED || accepted.revision!==revision ||
+    if (!base || accepted.phase!==SETTLED ||
         base.revision!==revision || base.tokens!==tokens || base.state==='partial' ||
         !base.from || !base.until || (short && !validShort(short,base))) return 'unmatched';
     if (base.from<now-retention) return 'expired';
@@ -95,7 +101,7 @@ function selectShorts(db,owner,turns,now){
     LEFT JOIN reports first ON first.owner=s.owner AND first.session=s.session AND first.turn=s.turn
       AND first.device=o.device AND first.version=2
     WHERE s.owner=? AND r.version=2 AND s.data IS NOT NULL AND a.phase=2
-      AND a.revision=s.revision AND h.tokens=s.tokens`);
+      AND h.tokens=s.tokens`);
   const winners=new Map();
   // Stream mirror evidence instead of materializing every mirror's progress.
   for (const c of candidates.iterate(owner)){
@@ -130,6 +136,9 @@ function bestWindow(a,b){
     precision(y)-precision(x) || a.id.localeCompare(b.id);
 }
 
+function sameEnd(a,b){
+  return a.ts===b.ts && (a.until??a.ts)===(b.until??b.ts);
+}
 function writer(db,owner,now){
   const where=' WHERE owner=? AND session=? AND turn=?';
   const original=db.prepare('SELECT h.tokens,h.ts,h.lifetime,h.observed,o.device,w.started AS "from",w.updated AS until,w.window FROM history h JOIN origins o USING(owner,session,turn) LEFT JOIN weekly w ON w.owner=h.owner AND w.session=h.session AND w.turn=h.turn AND w.tokens=h.tokens WHERE h.owner=? AND h.session=? AND h.turn=?');
@@ -143,8 +152,13 @@ function writer(db,owner,now){
     const k=[owner,r.session,r.turn];
     const e=r.evidence,version=e?2:1;
     const rows=versions.all(...k).map(v=>({...JSON.parse(v.data),device:v.device,version:v.version}));
-    const put=v=>{
+    const put=(v,old)=>{
       v.id=key([v]);
+      // Only transport fields belong in the replay ID. Keep same-end timing across corrections.
+      if (old && v.version===2 && sameEnd(v,old)) {
+        if (!v.from && (old.knownFrom || old.from)) v.knownFrom=old.knownFrom??old.from;
+        if (old.segments && old.from===v.from && old.tokens===v.tokens) v.segments=old.segments;
+      }
       save.run(...k,v.device,v.version,JSON.stringify(v));
       rows.push(v);
     };
@@ -159,21 +173,24 @@ function writer(db,owner,now){
       from:r.from,until:r.until,window:window?.start>=now-retention?window:null,
       state:e?.state||'done',revision:e?.revision||0,confirmed:e?.confirmed,correction:e?.correction};
     const i=rows.findIndex(v=>v.device===device && v.version===version);
-    if (i!==-1){
-      const old=rows[i];
-      if (candidate.revision<old.revision) return;
+    const old=rows[i];
+    if (old){
+      if (candidate.revision<old.revision) return 'stale';
       // An end marker can reach the log before the final response. A proven
       // tail may repair only this installation's exact, earlier settlement.
       const repair=candidate.revision>old.revision && candidate.ts===old.ts &&
         candidate.correction?.base===old.tokens && candidate.correction.lastAt<=old.ts;
-      if (old.observed===0 && candidate.observed!==0 && old.state==='done' && !repair) return;
+      if (old.observed===0 && candidate.observed!==0 && old.state==='done' && !repair) {
+        return version===2 && (candidate.from??null)===(old.from??null) && sameEnd(candidate,old) &&
+          candidate.state==='done' ? 'ignored':'stale';
+      }
       if (candidate.revision===old.revision){
         // Unversioned clients may deliver a replay after an authoritative correction.
         candidate.id=key([candidate]);
-        if (candidate.id===old.id) return;
+        if (candidate.id===old.id) return 'duplicate';
         const better=bestCount(candidate,old)<0;
         const compatible=old.tokens===candidate.tokens;
-        if (!compatible && !better) return;
+        if (!compatible && !better) return 'stale';
         if (compatible){
           const bounds=bestWindow(candidate,old)<0?candidate:old;
           Object.assign(candidate,{from:bounds.from,until:bounds.until,window:bounds.window,
@@ -184,13 +201,13 @@ function writer(db,owner,now){
       }
       rows.splice(i,1);
     }
-    put(candidate);
+    put(candidate,old);
     const superseded=new Set(rows.filter(v=>v.correction).map(v=>v.correction.base));
     const best=rows.filter(v=>v.confirmed || v.observed!==0 || !superseded.has(v.tokens)).sort(bestCount)[0];
     const match=rows.filter(v=>v.tokens===best.tokens).sort(bestWindow)[0];
     update.run(best.ts,best.tokens,best.lifetime,best.observed,...k);
     week.run(...k,best.tokens,match.from??null,match.window?JSON.stringify(match.window):null,match.device,match.until||0);
-    return true;
+    return 'accepted';
   };
 }
 
@@ -199,34 +216,146 @@ function writer(db,owner,now){
 const OPEN=0, AWAITING=1, SETTLED=2;
 function lifecycle(db,owner,now){
   const get=db.prepare('SELECT revision,ts,started,phase FROM activity WHERE owner=? AND session=? AND turn=? AND device=?');
-  const has=db.prepare('SELECT h.ts,o.device FROM history h JOIN origins o USING(owner,session,turn) WHERE h.owner=? AND h.session=? AND h.turn=?');
-  const settleMirrors=db.prepare('UPDATE activity SET phase=2 WHERE owner=? AND session=? AND turn=? AND device<>? AND phase<2 AND ts<=?');
+  const has=db.prepare(`SELECT max(h.ts,coalesce(w.updated,0)) ts,o.device FROM history h JOIN origins o USING(owner,session,turn)
+    LEFT JOIN weekly w USING(owner,session,turn) WHERE h.owner=? AND h.session=? AND h.turn=?`);
+  // Keep the accepted endpoint on a mirrored open run, so a later report can match its own start.
+  const settleMirrors=db.prepare(`UPDATE activity SET phase=2,ts=CASE WHEN phase=0 THEN ? ELSE ts END
+    WHERE owner=? AND session=? AND turn=? AND device<>? AND phase<2 AND ts<=?`);
   const put=db.prepare('INSERT OR REPLACE INTO activity VALUES(?,?,?,?,?,?,?,?)');
-  function record(device,r,receipt=false,changed=false){
-    const ts=receipt?Math.max(r.ts,r.until||0):r.ts;
+  const turn=' WHERE owner=? AND session=? AND turn=?',where=turn+' AND device=?';
+  const covered=db.prepare(`SELECT 1 FROM reports${turn} AND version=2
+    AND coalesce(json_extract(data,'$.from'),json_extract(data,'$.knownFrom'))<=?
+    AND coalesce(json_extract(data,'$.until'),json_extract(data,'$.ts'))>=?`);
+  const byEnd=db.prepare(`SELECT min(started) started FROM segments${where}
+    AND kind<>'inferred' AND ts=? AND revision<=? HAVING count(*)=1`);
+  // Retain a matched start without changing the client's original report or short eligibility.
+  const rememberStart=db.prepare(`UPDATE reports SET data=json_set(data,'$.knownFrom',?)${where}
+    AND version=2 AND json_extract(data,'$.from') IS NULL AND json_extract(data,'$.knownFrom') IS NULL
+    AND max(json_extract(data,'$.ts'),coalesce(json_extract(data,'$.until'),0))=?
+    AND json_extract(data,'$.revision')>=? RETURNING json_extract(data,'$.revision') revision`);
+  const retain=db.prepare(`INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?)
+    ON CONFLICT DO UPDATE SET ts=excluded.ts,revision=max(revision,excluded.revision),kind=excluded.kind
+    WHERE kind='inferred' AND excluded.kind<>'inferred' AND excluded.ts BETWEEN seen AND ts`);
+  const narrow=db.prepare(`UPDATE segments SET ts=?,revision=?,kind=?${where}
+    AND started=? AND kind='inferred' AND revision<=? AND ? BETWEEN seen AND ts`);
+  const bounded=db.prepare(`SELECT 1 FROM segments${where} AND started=? AND ts=? AND revision=? AND kind='unknown'`);
+  const empty=db.prepare(`DELETE FROM segments${where} AND started=? AND kind='inferred'
+    AND revision<=? AND ? BETWEEN seen AND ts`);
+  // Old reports may omit the start. Retire only an unambiguous, matching weak signal.
+  const dismiss=db.prepare(`DELETE FROM segments WHERE rowid=(SELECT min(rowid) FROM segments${where}
+    AND kind='waiting' AND started>=? AND ts=? AND revision=? HAVING count(*)=1)`);
+  // A verified log end can precede the hook's timeout boundary for the same run.
+  const release=db.prepare(`DELETE FROM segments${turn} AND started>=? AND (device<>? OR revision<=?)
+    AND (ts<=? OR (seen<=? AND (kind='inferred' OR (kind='unknown' AND device=? AND revision<?))))`);
+  function applyReceipt([owner,session,turn,device],from,ts,revision) {
+    release.run(owner,session,turn,from,device,revision,ts,ts,device,revision);
+  }
+  function lateStart(id,from,ts,revision) {
+    if (!from || from>=ts) return false;
+    const saved=rememberStart.get(from,...id,ts,revision);
+    if (!saved) return false;
+    applyReceipt(id,from,ts,saved.revision);
+    return true;
+  }
+  // Pending intervals can be a filtered subset. Only a complete list proves a pause.
+  const keepList=db.prepare(`INSERT INTO run_lists VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+    revision=excluded.revision,ts=excluded.ts,started=excluded.started,parts=excluded.parts
+    WHERE excluded.revision>revision OR (excluded.revision=revision AND excluded.ts>ts)`);
+  const runs=db.prepare(`SELECT parts FROM run_lists${where} AND started=? AND ts<=? AND revision<=?`);
+  const saveRuns=db.prepare(`UPDATE reports SET data=json_set(data,'$.segments',json(?))${where}
+    AND version=2 AND json_extract(data,'$.revision')=? AND json_extract(data,'$.tokens')=?
+    AND json_extract(data,'$.from')=? AND json_extract(data,'$.until')=?`);
+  // A missing quota window must not turn a known pause into running time.
+  function rememberRuns(id,r,prior,receipt,revision,ts) {
+    if (receipt && (!prior || prior.phase===SETTLED || prior.revision>revision || prior.ts>ts)) return;
+    const start=receipt?prior.started:r.started;
+    if (!start || start>=ts || (receipt && !(r.from<start))) return;
+    const previous=receipt?JSON.parse(runs.get(...id,start,ts,revision)?.parts??'null'):r.priorSegments;
+    if (!previous?.length) return;
+    const parts=[...previous,[start,ts]];
+    if (validSegments(parts)) saveRuns.run(JSON.stringify(parts),...id,revision,r.tokens,parts[0][0],ts);
+  }
+  function record(device,r,decision){
+    const receipt=!!decision;
+    let ts=receipt?Math.max(r.ts,r.until||0):r.ts;
     const revision=receipt?r.evidence?.revision||0:r.revision||0;
-    if (ts<now-retention || ts>now+300000) return;
+    if (decision==='stale' || ts<now-retention || ts>now+300000) return;
     const k=[owner,r.session,r.turn];
-    const prior=get.get(...k,device);
-    let phase=receipt?SETTLED:r.state==='active'?OPEN:r.tokens==null?SETTLED:AWAITING;
+    const id=[...k,device],prior=get.get(...id);
+    const matching=prior && prior.started<ts && prior.revision<=revision &&
+      (prior.ts===ts || (prior.phase===OPEN && prior.ts<=ts));
+    let start=r.started??r.from??(matching ? prior.started:null);
+    if (receipt && !start && decision!=='ignored') start=byEnd.get(...id,ts,revision)?.started;
+    start??=ts;
+    const missing=r.tokens===null && (r.state==='done' || r.missing);
+    let phase=receipt?SETTLED:r.state==='active'?OPEN:r.tokens==null && !missing?SETTLED:AWAITING;
+    // An older segment can finish after we have already observed the next start.
+    const complete=!receipt && r.priorSegments && !r.priorIncomplete;
+    if (complete) keepList.run(...id,revision,ts,start,JSON.stringify(r.priorSegments));
+    if (decision==='accepted' || (complete && r.state!=='active' && r.tokens!=null))
+      rememberRuns(id,r,prior,receipt,revision,ts);
+    if (decision==='ignored') dismiss.run(...id,r.from??0,ts,revision);
+    else if (receipt && (start<ts || r.from)) {
+      if (!r.from) rememberStart.get(start,...id,ts,revision);
+      applyReceipt(id,start,ts,revision);
+    }
+    if (decision==='ignored' && prior && (prior.started<start || prior.ts>ts ||
+        (prior.phase===OPEN && prior.started!==start))) return;
     if (!receipt) {
+      for (const [lo,hi] of r.priorSegments||[]) {
+        if (lo>=now-retention && !covered.get(...k,lo,hi) && !lateStart(id,lo,hi,0))
+          retain.run(...id,lo,hi,0,'waiting',lo);
+      }
+      if (phase===AWAITING && r.started) lateStart(id,r.started,ts,revision);
+      if (phase===AWAITING) narrow.run(ts,revision,missing?'unknown':'waiting',...id,start,revision,ts);
+      if (phase===SETTLED && r.started) empty.run(...id,start,revision,ts);
+      if (prior && start<prior.started && ts<=prior.started) return;
       const old=has.get(...k);
-      if (old?.ts>=ts && (!revision || (old.device!==device && !prior))) phase=SETTLED;
+      if (old?.ts>=ts && (!revision || (old.device!==device && (!prior || covered.get(...k,start,ts))))) {
+        if (phase===OPEN) ts=old.ts;
+        phase=SETTLED;
+      }
     }
     if (prior){
       if (prior.revision>revision) return;
       if (prior.revision===revision){
-        if (revision && phase<prior.phase) return;
+        // A 2.1 hub marked a done/null signal as settled even without a report.
+        const reopen=missing && prior.phase===SETTLED && ts===prior.ts && start===prior.started &&
+          !covered.get(...k,start,ts);
+        if (revision && phase<prior.phase && !reopen) return;
         if (!revision && ts<prior.ts) return;
-        if (ts===prior.ts && phase<=prior.phase) return;
+        if (ts===prior.ts && phase<=prior.phase && !reopen) return;
       }
     }
-    if (receipt && changed) settleMirrors.run(...k,device,ts);
-    const start=r.started??r.from??prior?.started??ts;
-    put.run(...k,device,revision,ts,start,phase);
+    if (!receipt && prior && prior.phase!==SETTLED && prior.started<start && prior.ts<=start) {
+      const open=prior.phase===OPEN;
+      retain.run(...id,prior.started,open?start:prior.ts,prior.revision,open?'inferred':'waiting',prior.ts);
+    }
+    if (decision==='accepted') settleMirrors.run(ts,...k,device,ts);
+    if (missing && phase===AWAITING && start<ts) retain.run(...id,start,ts,revision,'unknown',start);
+    put.run(...id,revision,ts,start,phase);
+  }
+  function bound(device,r){
+    if (!r || !only(r,['session','turn','started','ts','revision']) ||
+        ![r.session,r.turn].every(v=>typeof v==='string' && hex.test(v)) ||
+        !count(r.started) || !count(r.ts) || !count(r.revision) ||
+        r.ts<r.started || r.started<now-retention || r.ts>now+300000) return 'invalid';
+    const {started,ts,revision}=r,id=[owner,r.session,r.turn,device],prior=get.get(...id);
+    if (bounded.get(...id,started,ts,revision)) return 'ok';
+    if (narrow.run(ts,revision,'unknown',...id,started,revision,ts).changes) return 'ok';
+    if (prior?.started!==started || prior.revision>revision || prior.ts>ts) return 'unmatched';
+    if (prior.phase!==OPEN)
+      return prior.phase===AWAITING && prior.ts===ts && prior.revision===revision?'ok':'unmatched';
+    put.run(...id,revision,ts,started,AWAITING);
+    retain.run(...id,started,ts,revision,'unknown',prior.ts);
+    return 'ok';
+  }
+  function unknown(){
+    return db.prepare("SELECT started AS 'from',ts,2 observed FROM segments WHERE owner=? AND kind='unknown'").all(owner);
   }
   function pending(){
-    const rows=db.prepare('SELECT started,ts,phase FROM activity WHERE owner=? AND phase<2 ORDER BY started').all(owner);
+    const rows=db.prepare('SELECT started,ts,phase FROM activity WHERE owner=? AND phase<2 '+
+      'UNION ALL SELECT started,ts,1 FROM segments WHERE owner=? ORDER BY started').all(owner,owner);
     const intervals=[];
     for(const {started,ts,phase} of rows){
       const prev=intervals.at(-1);
@@ -244,6 +373,6 @@ function lifecycle(db,owner,now){
     if (saved.revision>(r.revision||0) || (r.state==='active' && saved.ts>r.ts && !r.revision)) return false;
     return r.state!=='active' || saved.phase===OPEN;
   }
-  return {record,pending,visible};
+  return {record,bound,unknown,pending,visible};
 }
 module.exports={validEvidence,validShortEntry,createLedger,writer,shortWriter,selectShorts,lifecycle};

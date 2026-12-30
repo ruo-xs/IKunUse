@@ -31,6 +31,26 @@ test('同一对设备的周和 5 小时分摊分别守恒，不重复记轮次',
   assert.deepEqual(allocateShort(pair.reverse()),result);
 });
 
+test('2.2 采样与运行边界相差 1 / 750 / 2000 毫秒时两个窗口仍分别守恒',()=>{
+  for(const delay of [0,1,750,2000]){
+    const row=(name,a,b,tokens,opening,closing)=>{
+      const first=a+delay/1000,last=b-delay/1000;
+      const r=turn(name,run(a,b,tokens,samples(snap(first,opening),snap(last,closing))),[[b-4,tokens]]);
+      r.weekly={start:at(first),end:at(last),reset:reset+86400,opening,closing,progress:[[at(b-4),tokens]]};
+      return r;
+    };
+    const rows=[row('A',0,59,10000,80,75),row('B',10,49,30000,79,76)];
+    for (const calc of [allocate,allocateShort]) {
+      const view=calc(rows);
+      const [total]=view.totals;
+      assert.equal(total.drop,5000000);
+      assert.equal(total.unassigned,delay && calc===allocateShort?2000000:0);
+      assert.equal(view.shares.At.units+view.shares.Bt.units+total.unassigned,total.drop);
+      assert.deepEqual(calc(rows.slice().reverse()),view);
+    }
+  }
+});
+
 test('同一轮跨 5 小时重置，保留两期可见降幅，空档不相减或重复计算 token',()=>{
   const next=reset+18000;
   const measured=samples(snap(0,60),snap(4800,96,next),snap(1200,58),snap(4200,99,next));

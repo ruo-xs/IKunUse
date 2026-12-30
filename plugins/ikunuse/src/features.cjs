@@ -72,7 +72,7 @@ function capture(dir,event) {
 }
 
 function responseReader(db,scope,owner) {
-  const select=db.prepare(`SELECT request,tokens,ts FROM samples
+  const select=db.prepare(`SELECT request,tokens,ts,model,window FROM samples
     WHERE scope=? AND status='completed' AND tokens IS NOT NULL AND request NOT LIKE 'anon:%'
     AND (owner IS NULL OR owner=?) ORDER BY ts,rowid`);
   return event=>select.all(scope(event),owner);
@@ -89,7 +89,8 @@ function includeUnflushed(dir,event,record,trace,read) {
   for (const r of live.slice(last+1)) {
     if (count(record.tokens+r.tokens)==null) { record.partial=true; break; }
     record.tokens+=r.tokens;
-    record.contextUsed=r.tokens;
+    // The task's local cursor determines whether this response preceded a reset.
+    record.liveContext=r;
     record.lastRequest=Math.max(record.lastRequest || 0,r.ts);
     record.confirmed=false;
     delete record.correction;

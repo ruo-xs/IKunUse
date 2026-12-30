@@ -25,6 +25,18 @@ function validPart(w,tokens,nested) {
   return true;
 }
 
+function validSegments(parts,limit=maxParts) {
+  return Array.isArray(parts) && parts.length>0 && parts.length<=limit &&
+    parts.every((p,i)=>Array.isArray(p) && p.length===2 && count(p[0]) && count(p[1]) &&
+      p[0]<p[1] && (i===0 || parts[i-1][1]<=p[0])) && parts.at(-1)[1]-parts[0][0]<=retention;
+}
+
+function missingRanges(row) {
+  const parts=row.segments;
+  return validSegments(parts) && parts[0][0]===row.from && parts.at(-1)[1]===row.ts ?
+    parts:[[row.from??row.ts,row.ts]];
+}
+
 function validWindow(w,tokens) {
   if (!validPart(w,tokens,false)) return false;
   if (!('parts' in w)) return true;
@@ -178,7 +190,7 @@ function allocate(rows) {
   for (const r of rows) {
     if (r.observed===0 && r.tokens===0) continue;
     if (r.observed===2 || !validWindow(r.weekly,r.tokens)) {
-      intervals.push({start:r.from??r.ts,end:r.ts});
+      for (const [start,end] of missingRanges(r)) intervals.push({start,end});
       continue;
     }
     windows.push(r);
@@ -258,4 +270,4 @@ function allocate(rows) {
   return {shares,totals};
 }
 module.exports={progressReader,windowFor,validWindow,legacyWindow,allocate,
-  validPart,consumed,maxPoints,maxParts};
+  validPart,validSegments,missingRanges,consumed,maxPoints,maxParts};

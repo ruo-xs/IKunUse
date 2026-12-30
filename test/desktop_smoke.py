@@ -9,7 +9,7 @@ from unittest.mock import patch
 if sys.platform!='win32': os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'plugins'/'ikunuse'/'src'))
 from desktop import Qt, Desktop, Floating, create_app, session_quota, TEAL, PURPLE, BLUE
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings, QTimer
+from PySide6.QtCore import QEvent, QPoint, QPointF, QProcess, QRect, QSettings, QTimer
 from PySide6.QtGui import QEnterEvent, QMouseEvent, QFontDatabase
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
@@ -406,6 +406,24 @@ b=dict(only,session='33333333',tokens=599,state='synced',started=first+12000,ts=
 c=dict(b,turn='1',started=first+22000,ts=first+26000)
 peer=dict(synced,rows=[c,b])
 shares={r['session']+r['turn']:dict(remote_turn,start=r['started'],end=r['ts'],revision=5) for r in (b,c)}
+# A rejected local estimate cannot hold the peer's authoritative share hostage.
+from desktop import attributed, weekly_estimate, short_estimate, task_status
+def check_terminal(**flags):
+    rejected=dict(a,**flags)
+    invalid=dict(turn,device=local['id'],revision=5)
+    merged=dict(remote_five,shares={**shares,'111111110':invalid})
+    return attributed(dict(dual,rows=[rejected],network=dict(network,devices=[local,peer],weekly=merged,fiveHour=merged)))
+accepted=check_terminal(baseIgnored=True,shortPending=True)
+ignored=accepted['rows'][0]
+assert task_status(ignored)==weekly_estimate(ignored)==short_estimate(ignored,accepted)=='本机估算未采纳'
+assert 'allocation' not in ignored and 'shortAllocation' not in ignored
+assert all('allocation' in x and 'shortAllocation' in x for x in accepted['network']['devices'][1]['rows'])
+missing=check_terminal(missing=True,tokens=None,segmentStarted=first+20000)
+assert task_status(missing['rows'][0])==weekly_estimate(missing['rows'][0])=='待结算'
+overlap,pause=missing['network']['devices'][1]['rows']
+assert overlap['waiting'] and overlap['shortWaiting']
+assert 'allocation' in pause and 'shortAllocation' in pause
+
 for pending in (True,False):
     prior=dict(turn,device=local['id'],revision=6 if pending else 5)
     split_five=dict(remote_five,shares={**shares,'111111110':prior})
@@ -478,6 +496,94 @@ ui.render(dict(dual,network=dict(status='offline')))
 assert '离线' in table.item(0,9).text() and '升级' not in ui.history.note.text()
 ui.render({'rows':[],'error':'offline'})
 assert ui.floating.active() is None and ui.history.table.rowCount()==0
+
+# The same session IDs, names and device IDs can recur across workspaces.
+identity=dict(data,sessionNames=names,accountGeneration=1,network=network)
+ui.render(identity)
+ui.floating.choose('22222222')
+ui.history.source.setCurrentIndex(1)
+ui.history.search.setText('33333333')
+ui.render(dict(identity,sessionNames={'22222222':'更名'}))
+assert ui.history.search.text()=='33333333' and ui.history.source.currentIndex()==1
+assert ui.floating.fixed=='22222222' and '更名' in ui.floating.session.text()
+ui.history.hide()
+ui.render(dict(identity,accountGeneration=2,sessionNames={'22222222':'更名'}))
+ui.history.search.undo()
+assert not ui.history.search.text() and ui.history.source.currentIndex()==0
+assert ui.floating.fixed is None and ui.history.remote is None
+assert '33333333' not in ui.history.heading.toolTip() and ui.history.list.count()==2
+ui.history.show()
+ui.history.search.setText('更名')
+ui.floating.choose('22222222')
+ui.render(dict(rows=[],error='待核验',accountGeneration=2))
+assert not ui.history.search.text() and ui.floating.fixed is None and ui.history.list.count()==0
+assert not ui.history.periods.rowCount() and '更名' not in ui.history.heading.toolTip()
+ui.render(dict(identity,accountGeneration=3))
+assert ui.history.list.count()==2
+
+# Old peers lack weekReset. Fresh peers expire independently of short and local balances.
+ui.history.source.setCurrentIndex(1)
+assert '62%' in ui.history.period.text()
+peer_balance=dict(synced,short=short,weekReset=time.time()+.15)
+ui.render(dict(identity,accountGeneration=3,network=dict(network,devices=[local,peer_balance])))
+assert '62%' in ui.history.period.text() and '52%' in ui.history.period.text()
+QTest.qWait(250)
+assert '62%' not in ui.history.period.text() and '52%' in ui.history.period.text()
+assert '69%' in ui.floating.face.accessibleDescription()
+
+# Exercise real QProcess signals with synthetic commands, never the user's Node worker.
+def await_worker(check):
+    for _ in range(400):
+        if check(): return
+        QTest.qWait(10)
+    assert check()
+
+start=ui.worker.start
+def launch(executable,arguments):
+    if launch_count.call_count in (1,3):
+        start(str(Path(prefs.name)/'missing-node'),[])
+    elif launch_count.call_count==2:
+        start(sys.executable,['-c','print(\'{"rows":[],"error":"offline"}\'); raise SystemExit(9)'])
+    else:
+        start(sys.executable,['-c','import sys; print(\'{"rows":[],"checked":77}\',flush=True);sys.stdin.read()'])
+
+with patch.dict(os.environ,{'CODEX_HOME':prefs.name}),patch.object(ui.worker,'start',side_effect=launch) as launch_count:
+    ui.retry_delays=(40,80)
+    ui.history.search.setText('私有搜索')
+    ui.refresh()
+    await_worker(lambda:launch_count.call_count==3 and ui.worker.state()==QProcess.NotRunning)
+    QTest.qWait(200)
+    assert launch_count.call_count==3 and not ui.retry.isActive()
+    assert not ui.history.search.text() and not ui.sessions
+    logfile=Path(prefs.name)/'ikunuse'/'errors.log'
+    failures=logfile.read_text(encoding='utf-8')
+    assert failures.count('desktop-worker')==3 and '私有搜索' not in failures and 'missing-node' not in failures
+    ui.refresh()
+    await_worker(lambda:ui.data.get('checked')==77)
+    assert launch_count.call_count==4
+    ui.retry_delays=(300,600)
+    ui.worker.kill()
+    assert ui.worker.waitForFinished(3000)
+    assert ui.retry.isActive() and logfile.read_text(encoding='utf-8').count('desktop-worker')==4
+    ui.refresh()
+    assert not ui.retry.isActive()
+    await_worker(lambda:ui.data.get('checked')==77)
+    ui.worker.kill()
+    assert ui.worker.waitForFinished(3000) and ui.retry.isActive()
+    ui.history.hide()
+    ui.floating.hide()
+    QTest.qWait(350)
+    assert launch_count.call_count==5 and not ui.retry.isActive()
+    ui.history.show()
+    ui.refresh()
+    await_worker(lambda:ui.data.get('checked')==77)
+    ui.worker.kill()
+    assert ui.worker.waitForFinished(3000) and ui.retry.isActive()
+    ui.shutdown()
+    QTest.qWait(350)
+    assert launch_count.call_count==6
+    assert not ui.worker.processId() and not ui.expiry.isActive() and not ui.retry.isActive()
+
 if sys.platform=='win32':
     from unittest.mock import Mock
     import windows_follow as w

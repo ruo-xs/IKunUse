@@ -1,10 +1,16 @@
 'use strict';
 const { count,retention } = require('../plugins/ikunuse/src/meter.cjs');
 const { hex } = require('../plugins/ikunuse/src/sync.cjs');
+const {validSegments,maxParts}=require('../plugins/ikunuse/src/weekly.cjs');
 
 // Only lifecycle markers persist. A frame can never change a token total.
 function validSignal(r) {
+  const parts=r?.priorSegments;
+  if (parts!==undefined && (!validSegments(parts,maxParts-1) || !(parts.at(-1)[1]<=r.started) ||
+      r.ts-parts[0][0]>retention)) return false;
   return !!r && [r.session,r.turn].every(id=>typeof id==='string' && hex.test(id)) &&
+    (r.priorIncomplete===undefined || (r.priorIncomplete===true && !!parts)) &&
+    (r.missing===undefined || (r.missing===true && r.tokens===null && r.state==='interrupted')) &&
     (r.tokens===null || count(r.tokens)!==null) && count(r.ts)>0 &&
     (r.revision==null || count(r.revision)!==null) &&
     (r.started==null || (count(r.started)>0 && r.started<=r.ts && r.ts-r.started<=retention)) &&
@@ -17,7 +23,8 @@ function telemetry(msg) {
     const {session,turn,tokens,used,capacity,ts,state,started,revision=0}=r;
     if (!validSignal(r) || ts>Date.now()+300000 ||
         ![used,capacity].every(n=>n===null || count(n)!==null)) throw Error();
-    return {session,turn,tokens,used,capacity,ts,state,revision,started:started>=Date.now()-retention?started:null};
+    return {session,turn,tokens,used,capacity,ts,state,revision,started:started>=Date.now()-retention?started:null,
+      priorSegments:r.priorSegments,priorIncomplete:r.priorIncomplete,missing:r.missing};
   });
   let short;
   if (msg.short!=null) {
@@ -27,7 +34,11 @@ function telemetry(msg) {
         (reset!=null && (!count(reset) || !count(reset*1000)))) throw Error();
     if (reset==null || reset>Date.now()/1000) short={left,reset:reset??null};
   }
-  return {left:msg.left,short,tasks:tasks.filter(r=>r.ts>=Date.now()-retention)};
+  const {weekReset}=msg;
+  if (weekReset!=null && (!count(weekReset) || !count(weekReset*1000))) throw Error();
+  const left=weekReset!=null && weekReset<=Date.now()/1000 ? null : msg.left;
+  return {left,weekReset:left!=null ? weekReset??undefined : undefined,short,
+    tasks:tasks.filter(r=>r.ts>=Date.now()-retention)};
 }
 
 function attachLive(app,owner,authorized,validDevice,read,observe) {
@@ -78,6 +89,7 @@ function attachLive(app,owner,authorized,validDevice,read,observe) {
           if (ws.device && (ws.device.id!==id || peers.get(id)!==ws)) throw Error();
           ws.frame=telemetry(msg);
           observe({id,name},ws.frame.tasks);
+          for (const task of ws.frame.tasks) {delete task.priorSegments;delete task.priorIncomplete;}
           ws.device={id,name};
           peers.set(id,ws);
           changed();

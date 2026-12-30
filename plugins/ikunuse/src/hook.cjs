@@ -1,5 +1,5 @@
 'use strict';
-const { transcript, attempts, selectMeter, defaultDir, ownerKey, issue } = require('./meter.cjs');
+const { transcript, attempts, selectMeter, defaultDir, ownerKey, issue, consistentIds } = require('./meter.cjs');
 const { capture, settle, includeUnflushed } = require('./features.cjs');
 const { observe, guard } = require('./guard.cjs');
 const { readAccount } = require('./account.cjs');
@@ -33,6 +33,7 @@ function write(dir,stage,action) {
 }
 
 async function handle(event, dir = defaultDir(), read = readAccount, launch) {
+  if (!event || !consistentIds(event)) return {};
   const childEvent=event?.agent_id || event?.agentId || event?.source?.subagent ||
     ((event?.thread_id??event?.threadId) && (event.thread_id??event.threadId)!==event.session_id);
   if (event?.hook_event_name==='SessionStart') {
@@ -99,6 +100,10 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
       if (check.resetContext) {
         meter.contextUsed = null;
         meter.contextWindow = null;
+        meter.contextAt=Math.max(Date.now(),meter.contextAt??0);
+        meter.contextSeq=(meter.contextSeq??0)+1;
+        meter.contextReset=true;
+        delete meter.liveContext;
       }
       if ('current' in check) {
         meter.model = check.modelInSummary ? null : check.current;
@@ -107,8 +112,9 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
     }
   }
   const saved=write(dir,'task',()=>track(dir,event,meter,account,null,claim,trace.requests));
-  if (launch===launchSample && owner && (interrupted || meter.tokens==null))
-    write(dir,'flush',()=>{if (pairing(dir,account)) launchSample(dir,'--flush','');});
+  const retry=claim && !owner && !ownerKey(account) && !account.mismatch;
+  if (launch===launchSample && (retry || (owner && (interrupted || meter.tokens==null))))
+    write(dir,'flush',()=>{if (pairing(dir,retry?meter:account)) launchSample(dir,'--flush','');});
   const stored = write(dir,'features',()=>{settle(dir,event,trace,owner,meter,saved?.tokens!=null);return true;});
   if (!stored) meter.guard = (meter.guard || '')+' · 特征写入失败，可运行 npm run recover';
   else if (!owner && !meter.mismatch) meter.guard += ' · 本机待核验';

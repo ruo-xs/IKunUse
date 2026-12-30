@@ -2,7 +2,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
-const { key, count, total, cutoff, retentionDays, defaultDir, ownerKey, withDb, ensureLocalHistory, measureRequests, issue } = require('./meter.cjs');
+const { key, count, total, cutoff, retentionDays, defaultDir, ownerKey, withDb, ensureLocalHistory, measureRequests,
+  childHeader, headerThread, matchesThread, observeContext, archiveRun, issue } = require('./meter.cjs');
 const { features, prune, sampleWriter, assign, responseReader, includeUnflushed } = require('./features.cjs');
 const { verified } = require('./report.cjs');
 const { mergeIdentity } = require('./identity.cjs');
@@ -20,7 +21,8 @@ function* files(dir) {
   }
 }
 
-function archiveShort(t) {
+function archivePart(t) {
+  if (t.aborted) archiveRun(t,t.requests.values(),t.done);
   if (t.shortLog && t.done && t.segment>0 && t.segment<64)
     (t.shortParts??=[])[t.segment-1]={log:t.shortLog,lastRequest:t.ts,end:t.done};
   delete t.shortLog;
@@ -30,23 +32,27 @@ function archiveShort(t) {
 async function parse(file,account,since) {
   const lines=createInterface({input:fs.createReadStream(file),crlfDelay:Infinity});
   const identity={},turns=new Map();
-  let thread,child=false,active,foreign=false;
+  let thread,child=false,agent,active,foreign=false;
   try {
     for await (const line of lines) {
-      if (!/session_meta|token_usage_record|task_started|task_complete|turn_aborted|turn_context|token_count/.test(line.slice(0,300))) continue;
+      if (!/session_meta|token_usage_record|task_started|task_complete|turn_aborted|turn_context|token_count|compacted/.test(line)) continue;
       let entry;
       try { entry=JSON.parse(line); } catch { continue; }
       const p=entry?.payload;
       if (!p) continue;
       if (entry.type==='session_meta') {
-        const id=p.id || p.session_id || p.sessionId;
+        const id=headerThread(p);
+        if (!id) return;
         foreign=!!thread && id!==thread;
         if (foreign) { active=null; continue; }
         if (!thread) {
-          if (typeof id!=='string' || !id.trim() || !path.basename(file).endsWith(id+'.jsonl')) return;
+          if (!path.basename(file).endsWith(id+'.jsonl')) return;
           thread=id;
-          child=!!p.source?.subagent;
-        }
+          child=childHeader(p);
+        } else if (childHeader(p) && !child) return;
+        const idAgent=p.agent_id??p.agentId;
+        if (agent && idAgent && agent!==idAgent) return;
+        agent??=idAgent;
         mergeIdentity(identity,[p.creator_user_id,p.creatorUserId],[p.creator_account_id,p.creatorAccountId]);
         for (const provider of [p.model_provider,p.modelProvider]) if (provider) {
           if (identity.provider && identity.provider!==provider) return;
@@ -60,33 +66,29 @@ async function parse(file,account,since) {
       const session=p.session_id ?? p.sessionId;
       const request=entry.type==='token_usage_record';
       const kind=entry.type==='event_msg' ? p.type : entry.type;
-      const source=request ? tid : tid ?? session;
-      if ((request || source!=null) && source!==thread || p.agent_id || p.agentId) { active=null; continue; }
-      if (foreign && tid!==thread) continue;
+      const compacted=entry.type==='compacted' || (entry.type==='event_msg' && kind==='context_compacted');
+      if (!request && !compacted && !['turn_context','task_started','task_complete','turn_aborted','token_count'].includes(kind)) continue;
+      if (!matchesThread(p,thread,request,identity,child,foreign,agent)) { active=null; continue; }
       foreign=false;
-      if (kind==='token_count') {
-        const at=count(Date.parse(entry.timestamp));
-        const target=id!=null && source===thread ? turns.get(id) : active;
-        if (target && at>=since) logShort(target,p,at,target.done,thread,target.event.turn_id);
-        const size=count(p.info?.model_context_window ?? p.info?.modelContextWindow);
-        if (active && (id==null || id===active.event.turn_id)) {
-          if (size) active.window=size;
-          active.used=total(p.info?.last_token_usage ?? p.info?.lastTokenUsage) ?? active.used;
-          const week=quota(p.rate_limits ?? p.rateLimits,10080,at);
-          if (week) {active.week=week;active.weekAt=at;}
-        }
-        continue;
-      }
-      if (typeof id!=='string' || !id.trim()) continue;
-      if (!request && !['turn_context','task_started','task_complete','turn_aborted'].includes(kind)) continue;
       const ts=Date.parse(entry.timestamp);
       if (!Number.isSafeInteger(ts) || ts<since || ts>Date.now()+300000) continue;
-      if (!turns.has(id)) turns.set(id,{event:{session_id:thread,turn_id:id},requests:new Map(),selections:[],child,segment:0});
+      if (kind==='token_count' || compacted) {
+        if (id!=null) active=turns.get(id);
+        if (!active) continue;
+        observeContext(active,kind,p,ts);
+        if (compacted) continue;
+        logShort(active,p,ts,active.done,thread,active.event.turn_id);
+        const week=quota(p.rate_limits ?? p.rateLimits,10080,ts);
+        if (week) {active.week=week;active.weekAt=ts;}
+        continue;
+      }
+      if (typeof id!=='string' || !id.trim()) { active=null; continue; }
+      if (!turns.has(id)) turns.set(id,{event:{session_id:thread,turn_id:id,agent_id:agent},requests:new Map(),selections:[],child,segment:0});
       active=turns.get(id);
       if (kind==='task_complete' || kind==='turn_aborted') { active.done=ts; active.aborted=kind==='turn_aborted'; continue; }
       if (kind==='task_started' || kind==='turn_context') {
         if (kind==='task_started') {
-          archiveShort(active);
+          archivePart(active);
           if (active.done) active.resumedAt=ts;
           active.done=null;active.aborted=false;active.week=null;
           active.segment++;
@@ -94,9 +96,10 @@ async function parse(file,account,since) {
         active.started ??= ts;
         active.effort=name(p.effort) || active.effort;
         active.baseline ??= name(p.model);
-        active.window=count(p.model_context_window ?? p.modelContextWindow) || active.window;
+        observeContext(active,kind,p,ts,kind==='task_started' && active.segment>1);
         continue;
       }
+      if (tid==null) active.sessionFallback=true;
       if (session && session!==thread) {
         if (!child || (active.event.thread_id && active.event.session_id!==session)) return;
         active.event.session_id=session;
@@ -109,8 +112,9 @@ async function parse(file,account,since) {
       const tokens=total(p.turn_token_usage ?? p.turnTokenUsage);
       const replay=active.requests.has(requestId);
       if (!replay) active.week=null;
-      if (!replay && active.aborted && ts>=active.done) {
-        archiveShort(active);
+      const resumed=!replay && active.aborted && ts>=active.done;
+      if (resumed) {
+        archivePart(active);
         active.done=null;active.aborted=false;active.week=null;active.resumedAt=ts;active.segment++;
       }
       if (!replay) beforeResponse(active,ts);
@@ -119,8 +123,8 @@ async function parse(file,account,since) {
         if (tokens!==null) original.aggregate=tokens;
         if (original.usage) continue;
       }
-      active.used=total(usage);
-      active.requests.set(requestId,{id:requestId,anonymous:!stable,ts,model:name(p.model),effort:active.effort,window:active.window,
+      if (!replay) observeContext(active,kind,p,ts,resumed);
+      active.requests.set(requestId,{id:requestId,anonymous:!stable,ts,model:name(p.model),effort:active.effort,window:active.contextWindow,
         segment:active.segment,aggregate:tokens??active.requests.get(requestId)?.aggregate,
         usage:usage && {input_tokens:usage.input_tokens ?? usage.inputTokens,output_tokens:usage.output_tokens ?? usage.outputTokens,
           reasoning_output_tokens:usage.reasoning_output_tokens ?? usage.reasoningOutputTokens,
@@ -145,11 +149,12 @@ function storeTurns(dir,owner,turns,since,read) {
     for (const t of turns) {
       t.requests=[...t.requests.values()];
       if (t.child) continue;
-      const complete=t.done && (!t.requests.length || t.done>=t.ts);
-      const ts=complete ? t.done : t.ts;
-      const meter=measureRequests(t.requests,t.done);
+      const latest=Math.max(t.ts??0,t.resumedAt??0);
+      const complete=t.done && t.done>=latest;
+      const ts=complete ? t.done : latest;
+      const meter={...t,...measureRequests(t.requests,t.done)};
       includeUnflushed(dir,t.event,meter,t,read);
-      if (!complete && t.ts>Date.now()-1800000) {
+      if (!complete && ts>Date.now()-1800000) {
         saveTask(owner,t,ts,meter,'active');
         added.incomplete++;
         continue;
@@ -157,31 +162,35 @@ function storeTurns(dir,owner,turns,since,read) {
       if (!complete) meter.partial=true;
       added.history+=saveTask(owner,t,ts,meter,!complete?'partial':t.aborted?'interrupted':'done');
       if (!t.requests.length) continue;
-      if (model) added.models+=model(t.event,t,ts);
+      if (model) added.models+=model(t.event,{...t,window:meter.contextWindow},ts);
     }
     db.exec('COMMIT');
   });
   return added;
 }
 
-function storeFile(dir,account,turns,stamp,since,shortOnly) {
+function storeFile(dir,account,turns,stamp,since,legacy) {
   const owner=ownerKey(account);
   return features(dir,(db,scope)=>{
     let added={};
-    if (shortOnly) {
-      // Version 2.0 already imported this exact file. Do not replay its base events.
+    // Older indexes skipped session-only requests and context invalidations.
+    // Keep all other turns untouched, except for the existing v4 short-window import.
+    const affected=t=>t.sessionFallback || t.contextReset || t.runs?.length || t.event.agent_id;
+    if (legacy===4) {
       withDb(dir,meter=>{
         meter.exec('BEGIN IMMEDIATE');
         ensureShort(meter);
-        for (const t of turns) if (t.shortLog || t.shortParts)
+        for (const t of turns) if (!affected(t) && (t.shortLog || t.shortParts))
           restoreShort(meter,owner,t,measureRequests(t.requests.values(),t.done),since);
         meter.exec('COMMIT');
       });
-    } else added=storeTurns(dir,owner,turns,since,responseReader(db,scope,owner));
+    }
+    if (legacy) turns=turns.filter(affected);
+    if (turns.length) added=storeTurns(dir,owner,turns,since,responseReader(db,scope,owner));
     const write=sampleWriter(db);
     const clear=db.prepare('DELETE FROM pending WHERE scope=?');
     db.exec('BEGIN IMMEDIATE');
-    if (!shortOnly) for (const t of turns) {
+    for (const t of turns) {
       const id=scope(t.event);
       for (const r of t.requests) write(id,owner,r,t.child);
       if (t.saved || t.child) {
@@ -209,14 +218,14 @@ async function recover(dir,account,{force=false}={}) {
       try {
         const stat=fs.statSync(file);
         if (stat.mtimeMs<since) continue;
-        const id=key(['tasks-v5',installation,ownerKey(account),file]);
-        const prior=index.get(id);
-        if (!force && prior && prior.modified===stat.mtimeMs && prior.size===stat.size) { result.unchanged++; continue; }
-        const legacy=!force && !prior && index.get(key(['tasks-v4',installation,ownerKey(account),file]));
-        const shortOnly=legacy && legacy.modified===stat.mtimeMs && legacy.size===stat.size;
+        const stamp=v=>key(['tasks-v'+v,installation,ownerKey(account),file]);
+        const id=stamp(6),prior=index.get(id);
+        const same=r=>r?.modified===stat.mtimeMs && r.size===stat.size;
+        if (!force && same(prior)) { result.unchanged++; continue; }
+        const legacy=!force && !prior && [5,4].find(v=>same(index.get(stamp(v))));
         const turns=await parse(file,account,since);
         if (!turns) { result.skipped++; continue; }
-        const added=storeFile(dir,account,turns,[id,stat.size,stat.mtimeMs,days],since,shortOnly);
+        const added=storeFile(dir,account,turns,[id,stat.size,stat.mtimeMs,days],since,legacy);
         result.scanned++;
         for (const field of Object.keys(added)) result[field]+=added[field];
       } catch (e) {

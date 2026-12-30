@@ -68,10 +68,25 @@ function hasShort(row) {
     (row.parts??[row]).some(({shortSamples:s})=>s?.opening || s?.closing || s?.samples?.length));
 }
 
-function shortPending(db,cfg,row) {
+const baseStamp='json_array(h.ts,h.tokens,h.lifetime,h.observed,t.updated,t.state,t.sampled,t.endLeft,coalesce(m.revision,0))';
+const baseTables='history h JOIN tasks t USING(owner,session,turn) JOIN task_meta m USING(scope)';
+
+function ignoredRows(db,cfg) {
+  const ids=new Set();
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").get()){
+    const rows=db.prepare(`SELECT h.session,h.turn FROM ${baseTables} JOIN deliveries d USING(session,turn)
+      WHERE h.owner=? AND d.target=? AND d.protocol=2 AND d.kind='ignored:'||(SELECT id FROM installation)
+      AND d.stamp=${baseStamp} AND t.state='done'`);
+    for(const r of rows.iterate(cfg.owner,targetKey(cfg))) ids.add(r.session+r.turn);
+  }
+  return ids;
+}
+
+function shortPending(db,cfg,row,ignored) {
   if (!cfg || !hasShort(row) || !count(row.tokens) ||
       !['done','interrupted'].includes(row.state) || row.started<Date.now()-retention) return false;
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deliveries'").get()) return true;
+  if ((ignored??ignoredRows(db,cfg)).has(row.session+row.turn)) return false;
   return !db.prepare(`SELECT 1 FROM deliveries WHERE target=? AND protocol=2 AND kind='short'
     AND session=? AND turn=? AND json_extract(stamp,'$[0]')=? AND json_extract(stamp,'$[1]')=?
     AND json_extract(stamp,'$[2]')=?`).get(targetKey(cfg),row.session,row.turn,row.revision,row.tokens,row.shortRevision);
@@ -79,7 +94,7 @@ function shortPending(db,cfg,row) {
 
 // A receipt covers the transmitted revision only. A changed request, task,
 // window or history row remains eligible even if an older upload finishes last.
-function pending(dir,cfg,mode,short,delivered,learned,blocked) {
+function pending({dir,cfg,client,queryStarted,blocked},mode,short,delivered,learned) {
   const target=targetKey(cfg);
   const now=Date.now(),since=now-retention;
   return withDb(dir,db=>{
@@ -104,9 +119,13 @@ function pending(dir,cfg,mode,short,delivered,learned,blocked) {
           JOIN history h USING(owner,session,turn)
           WHERE t.owner=? AND t.session=? AND t.turn=? AND m.revision=? AND t.tokens=? AND h.tokens=t.tokens
             AND s.revision=? AND t.state IN ('done','interrupted') AND h.ts>=?`);
-        for (const {data,signal,short,stamp,protocol,ts} of delivered){
+        const currentBase=delivered.some(i=>i.checkBase) && db.prepare(`SELECT 1 FROM ${baseTables}
+          WHERE h.owner=? AND h.session=? AND h.turn=? AND h.ts>=? AND ${baseStamp}=?`);
+        for (const {data,signal,short,bound,ignored,checkBase,stamp,protocol,ts} of delivered){
           if (short && !current.get(cfg.owner,data.session,data.turn,data.revision,data.tokens,data.shortRevision,receiptCutoff)) continue;
-          ack.run(target,protocol,data.session,data.turn,short?'short':signal?'state':'turn',stamp,ts??data.ts);
+          if (checkBase && !currentBase.get(cfg.owner,data.session,data.turn,receiptCutoff,stamp)) continue;
+          const kind=ignored?'ignored:'+client.id:bound?'bound:'+data.started:short?'short':signal?'state':'turn';
+          ack.run(target,protocol,data.session,data.turn,kind,stamp,ts??data.ts);
         }
         db.exec('COMMIT');
       } catch(e) {db.exec('ROLLBACK');throw e;}
@@ -117,34 +136,44 @@ function pending(dir,cfg,mode,short,delivered,learned,blocked) {
     const details=!!mode && has('tasks'),meta=details && has('task_meta');
     const joinMeta=meta?' LEFT JOIN task_meta m ON m.scope=t.scope ':' ';
     const revision=meta?'coalesce(m.revision,0)':'0';
-    const queue=[];
+    const queue=[],ignored=mode===2 && meta && ignoredRows(db,cfg);
     // A user can close the overlay while the task is running. Persist its
     // presence independently of the transient WSS connection and token rows.
     if (mode===2 && details) {
       const start=meta?"coalesce(json_extract(m.data,'$.segmentAt'),t.started)":"t.started";
       const states=db.prepare(`SELECT t.session,t.turn,${start} started,t.updated ts,t.state,t.tokens,${revision} revision,
-        json_array(t.updated,t.state,t.tokens,${revision}) stamp
-        FROM tasks t ${joinMeta}
+        ${meta?'m.data':'NULL'} meta,d.stamp
+        FROM tasks t ${joinMeta} LEFT JOIN deliveries d ON d.target=? AND d.protocol=2 AND d.kind='state'
+          AND d.session=t.session AND d.turn=t.turn
         WHERE t.owner=? AND t.updated>=? AND (t.state='active' OR
-          (t.state IN ('done','interrupted') AND t.tokens IS NULL))
-          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=? AND d.protocol=2 AND d.kind='state'
-            AND d.session=t.session AND d.turn=t.turn AND d.stamp=json_array(t.updated,t.state,t.tokens,${revision}))
-        ORDER BY (t.updated>?), t.updated LIMIT ?`).all(cfg.owner,since,target,now+300000,batchSize);
-      for(const {stamp,...data} of states){
+          (t.state IN ('done','interrupted') AND (t.tokens IS NULL ${meta?"OR json_array_length(m.data,'$.parts')>0":''})))
+        ORDER BY (t.updated>?), t.updated`);
+      for(const {stamp:old,meta:raw,...data} of states.iterate(target,cfg.owner,since,now+300000)){
+        if (blocked.has('state'+data.session+data.turn)) continue;
         if (!data.started || data.started>data.ts || data.started<since) data.started=null;
+        const m=JSON.parse(raw||'{}');
+        if (data.started) data.priorSegments=require('./tasks.cjs').priorSegments(m,since);
+        if (data.priorSegments && data.priorSegments.length<m.parts.length) data.priorIncomplete=true;
+        if (data.state!=='active' && data.tokens!=null &&
+            (!data.priorSegments || data.priorSegments.length!==m.parts.length || ignored.has(data.session+data.turn))) continue;
+        if (data.state==='interrupted' && m.missing) data.missing=true;
+        const stamp=JSON.stringify([data.ts,data.state,data.tokens,data.revision,data.started,data.priorSegments,data.missing,data.priorIncomplete]);
+        if (old===stamp) continue;
         queue.push({data,signal:true,stamp});
+        if (queue.length===batchSize) break;
       }
     }
     const taskFields=details?',t.scope,t.started,t.updated,t.state,t.tokens taskTokens,'+
       'CASE WHEN t.startOwner=h.owner AND t.tokens=h.tokens THEN t.sampled END sampled,t.startLeft opening,t.startReset,t.endLeft closing,t.endReset'+(meta?',m.revision,m.data taskMeta':''):'';
-    const stamp='json_array(h.ts,h.tokens,h.lifetime,h.observed'+(details?',t.updated,t.state,t.sampled,t.endLeft,'+revision:'')+')';
+    const stamp=meta?baseStamp:'json_array(h.ts,h.tokens,h.lifetime,h.observed'+(details?',t.updated,t.state,t.sampled,t.endLeft,0':'')+')';
     const rows=db.prepare(`SELECT h.session,h.turn,h.ts,h.tokens,h.lifetime,h.observed,${stamp} stamp ${taskFields}
       FROM history h ${details?'LEFT JOIN tasks t ON t.owner=h.owner AND t.session=h.session AND t.turn=h.turn '+joinMeta:''}
-      WHERE h.owner=? AND h.ts>=? ${details?"AND (t.state IS NULL OR t.state<>'active')":''}
-        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=? AND d.protocol=? AND d.kind='turn'
+      WHERE h.owner=? AND h.ts>=? ${details?"AND (t.state IS NULL OR t.state NOT IN ('active','pending'))":''}
+        ${meta?"AND coalesce(json_extract(m.data,'$.missing'),0)=0":''}
+        AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=? AND d.protocol=? AND d.kind IN ('turn',?)
           AND d.session=h.session AND d.turn=h.turn AND d.stamp=${stamp})
       ORDER BY (${details?'max(h.ts,coalesce(t.updated,0))':'h.ts'}>?),h.ts LIMIT ?`)
-      .all(cfg.owner,since,target,mode,now+300000,batchSize);
+      .all(cfg.owner,since,target,mode,'ignored:'+client.id,now+300000,batchSize);
     const attempts=progressReader(db);
     for(const r of rows){
       const {session,turn,ts,tokens,lifetime,observed}=r;
@@ -162,7 +191,7 @@ function pending(dir,cfg,mode,short,delivered,learned,blocked) {
             data.evidence.correction=r.correction;
         }
       }
-      queue.push({data,stamp:r.stamp,signal:false});
+      queue.push({data,stamp:r.stamp,signal:false,checkBase:!!(meta && r.taskMeta && data.evidence)});
     }
     if (short && mode===2 && meta && has('task_short')) {
       const candidates=db.prepare(`SELECT h.session,h.turn,h.ts,h.tokens,h.observed,s.data shortData,s.revision shortRev ${taskFields}
@@ -179,7 +208,7 @@ function pending(dir,cfg,mode,short,delivered,learned,blocked) {
       let n=0;
       for (const r of candidates.iterate(cfg.owner,since,since,since,target,now+300000)){
         const {session,turn,ts,tokens,revision}=r;
-        if (blocked?.has(session+turn)) continue;
+        if (blocked.has(session+turn) || ignored.has(session+turn)) continue;
         r.owner=cfg.owner;
         require('./tasks.cjs').enrichTask(db,r,{revision,data:r.taskMeta,short:{revision:r.shortRev,data:r.shortData}});
         if (!hasShort(r)) continue;
@@ -190,6 +219,26 @@ function pending(dir,cfg,mode,short,delivered,learned,blocked) {
         if (Buffer.byteLength(JSON.stringify(data))>63000) data.short=null;
         const stamp=JSON.stringify([revision,tokens,shortRevision,key([data])]);
         queue.push({data,stamp,ts,until:r.updated,short:true});
+        if (++n===batchSize) break;
+      }
+    }
+    if (mode===2 && meta && count(queryStarted) && queryStarted<=now) {
+      const bounds=db.prepare(`WITH edges AS (
+        SELECT t.session,t.turn,coalesce(json_extract(m.data,'$.segmentAt'),t.started) started,t.updated ts,m.revision
+        FROM tasks t JOIN task_meta m USING(scope) WHERE t.state='pending' AND t.owner=?
+          AND coalesce(json_extract(m.data,'$.unbound'),0)=0
+        UNION ALL
+        SELECT t.session,t.turn,p.value->>'started',p.value->>'updated',p.value->>'boundRevision'
+        FROM tasks t JOIN task_meta m USING(scope),json_each(m.data,'$.parts') p
+        WHERE t.owner=? AND (t.state IN ('active','pending') OR m.data->>'missing') AND p.value->>'boundRevision'>0)
+        SELECT * FROM edges e WHERE started BETWEEN ? AND ts AND ts<=?
+          AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.target=? AND d.protocol=2 AND d.kind='bound:'||e.started
+            AND d.session=e.session AND d.turn=e.turn AND d.stamp=json_array(e.started,e.ts,e.revision))
+        ORDER BY ts`);
+      let n=0;
+      for (const data of bounds.iterate(cfg.owner,cfg.owner,since,queryStarted,target)){
+        if (blocked.has('bound'+data.session+data.turn+data.started)) continue;
+        queue.push({data,bound:true,stamp:JSON.stringify([data.started,data.ts,data.revision])});
         if (++n===batchSize) break;
       }
     }
@@ -216,10 +265,11 @@ function packet(queue,owner,device,manual,filter,mode){
       bytes=Buffer.byteLength(JSON.stringify(data))+1;
     }
     if (item.short && !body.shorts) bytes+=Buffer.byteLength(',"shortVersion":1,"shorts":[]');
+    if (item.bound && !body.bounds) bytes+=Buffer.byteLength(',"bounds":[]');
     if (size+bytes>65536 || sent.length===batchSize) break;
     size+=bytes;
     if (item.short && !body.shorts) Object.assign(body,{shortVersion:1,shorts:[]});
-    (item.short?body.shorts:item.signal?body.signals:body.rows).push(data);
+    (item.bound?(body.bounds??=[]):item.short?body.shorts:item.signal?body.signals:body.rows).push(data);
     sent.push(item);
   }
   if (queue.length && !sent.length) throw new Error('任务证据超过同步上限');
@@ -265,8 +315,9 @@ async function sync(dir, account, { manual=false, filter='', background=false, c
   if (cfg.owner !== ownerKey(account) || account.mismatch) throw new Error('配对文件与当前登录用户或工作区不匹配');
   const client=device(dir);
   const requested=!weekly?0:evidence===false?1:evidence===true?2:null;
-  let {queue,mode}=pending(dir,cfg,requested,short);
   const blocked=new Set();
+  const context={dir,cfg,client,queryStarted:account.queryStarted,blocked};
+  let {queue,mode}=pending(context,requested,short);
   let accepted=0,expired=0,shortFuture=0;
   if(background && !queue.length) return {accepted:0};
   const deadline=Date.now()+(manual?30000:background?8000:1300);
@@ -285,8 +336,18 @@ async function sync(dir, account, { manual=false, filter='', background=false, c
     const statuses=result.statuses,ack=[];
     const verified=supported && body.shorts && result.shortDigest===key([body.shorts]) &&
       Array.isArray(result.shortStatuses) && result.shortStatuses.length===body.shorts.length;
-    let signal=0,row=0,index=0,futureCount=0;
+    const extended=protocol===2 && result.lifecycleVersion===1;
+    if (extended && (!Array.isArray(result.decisions) || result.decisions.length!==body.rows.length ||
+        result.decisionDigest!==key([body.rows,result.decisions]))) throw Error('同步处理结果无效');
+    const bounds=extended && body.bounds && result.boundStatuses?.length===body.bounds.length &&
+      result.boundDigest===key([body.bounds,result.boundStatuses]);
+    let signal=0,row=0,index=0,bound=0,futureCount=0;
     for(const item of sent){
+      if (item.bound) {
+        if (bounds && result.boundStatuses[bound++]==='ok') ack.push({...item,protocol});
+        else blocked.add('bound'+item.data.session+item.data.turn+item.data.started);
+        continue;
+      }
       if (item.short){
         const status=verified && result.shortStatuses[index++];
         if (status==='ok') ack.push({...item,protocol});
@@ -299,14 +360,24 @@ async function sync(dir, account, { manual=false, filter='', background=false, c
       if (item.signal && protocol<2) continue;
       const status=item.signal?result.acknowledged[signal++]:statuses[row++];
       if (status==='future'){futureCount++;continue;}
+      if (item.signal && !extended && (item.data.priorSegments || item.data.missing ||
+          (item.data.state==='done' && item.data.tokens===null))) {
+        blocked.add('state'+item.data.session+item.data.turn);
+        continue;
+      }
       if (!item.signal) {
-        if (status==='ok') accepted++;
+        const decision=extended && result.decisions[row-1];
+        if (decision==='ignored' && item.checkBase && item.data.observed!==0) {
+          ack.push({...item,ignored:true,protocol});
+          continue;
+        }
+        if (status==='ok') accepted+=Number(decision!=='stale');
         else expired++;
       }
       ack.push({...item,protocol});
     }
     const nextMode=requested==null?learned:Math.min(learned,requested);
-    const next=pending(dir,cfg,nextMode,supported,ack,learned,blocked);
+    const next=pending(context,nextMode,supported,ack,learned);
     queue=next.queue;mode=next.mode;
     // Finish the other pages before a rejected first page can be queued again.
     if ((!manual && !(background && blocked.size)) || !queue.length || futureCount)
@@ -329,4 +400,4 @@ async function pair(dir, account, path) {
   fs.renameSync(tmp,clientPath(dir));
 }
 
-module.exports = { validCorrection, device, display, sync, pair, pairing, clientPath, config, batchSize, labelPattern, hex, shortPending, supportsShort };
+module.exports = { validCorrection, device, display, sync, pair, pairing, clientPath, config, batchSize, labelPattern, hex, shortPending, supportsShort, ignoredRows };

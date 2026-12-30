@@ -3,12 +3,17 @@ const { count, percent } = require('./meter.cjs');
 const { missingIdentity } = require('./identity.cjs');
 const { quota } = require('./short-samples.cjs');
 const fmt = n => n.toLocaleString('en-US');
+function accountShares(row) {
+  // A resumed turn can keep the same token count but close with a different or missing denominator.
+  const share=percent(row.tokens,row.lifetime);
+  const previous=(row.shares || []).filter(s=>s.shareTokens!==row.tokens || s.share!==share);
+  return {share,previous};
+}
+
 function historyShare(row) {
-  const shares=row.shares || [];
-  const current=shares.find(s=>s.shareTokens===row.tokens);
-  const ratio=current?.share || percent(row.tokens,row.lifetime);
-  const parts=ratio ? ['占账户累计 ' + ratio] : [];
-  for (const s of shares) if (s!==current)
+  const {share,previous}=accountShares(row);
+  const parts=share ? ['占账户累计 ' + share] : [];
+  for (const s of previous)
     parts.push('原轮末占账户累计 ' + s.share + '（按 ' + fmt(s.shareTokens) + ' token）');
   return parts.join(' · ') || '占账户累计 未记录';
 }
@@ -33,21 +38,15 @@ function quotaLayout(plan) {
 
 function windows(limits,plan,placeholders=false) {
   const layout=quotaLayout(plan);
-  let slots=[limits?.primary,limits?.secondary];
-  if (layout!=='auto') {
-    slots=(layout==='dual' ? [300,10080] : [10080]).map(minutes=>{
-      const balance=quota(limits,minutes);
-      return {windowDurationMins:minutes,resetsAt:balance?.reset,
-        usedPercent:balance ? Number((100-balance.left).toFixed(6)) : null};
-    });
-  }
-  return slots.map((w,i) => {
-    const mins=w?.windowDurationMins ?? w?.window_minutes;
-    const label = !count(mins) ? ['主窗口', '次窗口'][i] :
-      mins === 10080 ? '周额度' : mins % 60 ? mins + '分钟额度' : mins / 60 + '小时额度';
-    const used=w?.usedPercent ?? w?.used_percent;
-    if (!Number.isFinite(used) || used < 0) return placeholders && layout!=='auto' ? label+' —' : undefined;
-    const reset=w.resetsAt ?? w.resets_at;
+  const slots=layout==='dual' ? [300,10080] : layout==='week' ? [10080] :
+    [limits?.primary,limits?.secondary].map(w=>w?.windowDurationMins??w?.window_minutes).filter(count);
+  const at=Date.now();
+  return [...new Set(slots)].map(mins=>{
+    const label=mins===10080 ? '周额度' : mins%60 ? mins+'分钟额度' : mins/60+'小时额度';
+    const balance=quota(limits,mins,at);
+    if (!balance) return placeholders && layout!=='auto' ? label+' —' : undefined;
+    const used=Number((100-balance.left).toFixed(6));
+    const reset=balance.reset;
     const date = new Date(reset * 1000);
     const when = count(reset) && Number.isFinite(date.getTime()) ?
       '（' + date.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23' }) + ' 重置）' : '';
@@ -101,4 +100,4 @@ function report(meter, account, interrupted = false) {
   if (account.error) parts.push(account.error);
   return parts.join(' · ');
 }
-module.exports = { report, accountText, percent, historyShare, windows, verified, quotaLayout };
+module.exports = { report, accountText, percent, accountShares, historyShare, windows, verified, quotaLayout };

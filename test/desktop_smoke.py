@@ -9,7 +9,7 @@ from unittest.mock import patch
 if sys.platform!='win32': os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'plugins'/'ikunuse'/'src'))
 from desktop import Qt, Desktop, Floating, create_app, session_quota, TEAL, PURPLE, BLUE
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSettings, QTimer
 from PySide6.QtGui import QEnterEvent, QMouseEvent, QFontDatabase
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
@@ -57,6 +57,45 @@ for pinned in (False,True):
     assert ui.floating.pinned==pinned and ui.floating.isVisible()
     check_taskbar()
 assert ui.history.table.rowCount()==4 and len(ui.sessions)==2
+names={'11111111':'账本 & 核对','22222222':'<b>Release</b> 发布复核 '+('超长标题'*30)}
+ui.render(dict(data,sessionNames=names))
+app.processEvents()
+assert ui.history.list.item(0).text()==names['11111111']
+assert ui.history.heading.text()==names['11111111'] and '账本 && 核对' in ui.floating.session.text()
+assert '11111111' not in ui.floating.session.text()
+menu=ui.floating.session_menu
+menu.setAttribute(Qt.WA_DontShowOnScreen)
+menu_checks=[]
+def switch_account():
+    try:
+        menu_checks.append('账本 && 核对' in menu.actions()[1].text())
+        ui.render(dict(data,sessionNames=names,week=dict(left=65,reset=reset)))
+        menu_checks.append(menu.isVisible())
+        ui.render(dict(rows=[],error='无法核验账户'))
+        menu_checks.append(not menu.isVisible())
+    finally: menu.close()
+QTimer.singleShot(0,switch_account)
+ui.floating.select_session()
+assert menu_checks==[True,True,True]
+assert not ui.floating.session_menu.actions() and ui.history.list.count()==0
+assert '账本' not in ui.floating.session.toolTip()+ui.history.heading.toolTip()
+ui.render(dict(data,sessionNames=names))
+ui.history.search.setText('rEleAsE')
+assert ui.history.list.count()==1 and ui.history.current=='22222222'
+assert ui.history.heading.textFormat()==Qt.PlainText and '…' in ui.history.heading.text()
+assert '&lt;b&gt;' in ui.history.heading.toolTip() and '<b>Release' not in ui.history.heading.toolTip()
+ui.floating.choose('22222222')
+assert '…' in ui.floating.session.text() and names['22222222'] in ui.floating.session.accessibleName()
+assert '固定' in ui.floating.session.text()
+ui.history.search.setText('1111')
+assert ui.history.current=='11111111'
+ui.history.search.clear()
+ui.render(dict(data,sessionNames={'22222222':'改名后'}))
+assert '改名后' in ui.floating.session.text() and ui.floating.active()=='22222222'
+assert '11111111' in ui.history.heading.text()
+ui.floating.choose(None)
+ui.render(data)
+assert '11111111' in ui.floating.session.text() and '改名后' not in ui.floating.session.toolTip()
 assert '1 个百分点' in session_quota(ui.history.rows,data)
 share=dict(units=250000,tokens=1000,start=now-5000,end=now,reset=reset)
 weekly=dict(shares={'111111110':share},totals=[dict(reset=reset,unassigned=0)])

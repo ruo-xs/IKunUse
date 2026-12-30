@@ -2,6 +2,7 @@
 import json
 import sys
 from datetime import datetime
+from html import escape
 from pathlib import Path
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QProcess, QSettings, QTimer
 from PySide6.QtGui import (QCursor, QPainter, QPen, QColor, QFont, QIcon, QPixmap, QLinearGradient,
@@ -253,6 +254,13 @@ def group(rows):
     for row in rows: result.setdefault(row['session'],[]).append(row)
     return result
 
+def session_title(data,key):
+    return data.get('sessionNames',{}).get(key) or '会话  '+key[:8]
+
+def session_tip(data,key):
+    name=data.get('sessionNames',{}).get(key)
+    return '<qt>'+((escape(name)+'<br>') if name else '')+'会话编号 '+escape(key[:8])+'</qt>'
+
 def task_status(r):
     if r['state']=='synced': return '已同步' if not r.get('observed') else '同步估算'
     if r['state']=='done' and r.get('observed'): return '已估算' if r['observed']==1 else '部分记录'
@@ -351,6 +359,8 @@ class Floating(QWidget):
         self.session.setCursor(Qt.PointingHandCursor)
         self.session.clicked.connect(self.select_session)
         self.session.setToolTip('切换会话，或自动跟随最新任务')
+        self.session_menu=QMenu(self)
+        self.session_menu.setToolTipsVisible(True)
         self.refresh=button(self.face,'refresh','立即刷新账户额度',app.refresh)
         self.refresh.move(292,266)
         self.controls=[(w,w.geometry()) for w in self.face.children() if isinstance(w,QWidget)]
@@ -478,14 +488,22 @@ class Floating(QWidget):
         return rows[0] if rows else {}
 
     def select_session(self):
-        menu=QMenu(self)
+        menu=self.session_menu
         for key in [None,*self.app.sessions]:
-            title='自动跟随最新任务' if key is None else f'{key[:8]}    {when(self.app.sessions[key][0]["ts"])}'
-            a=menu.addAction(title)
+            title='自动跟随最新任务'
+            if key:
+                name=session_title(self.app.data,key)
+                name=menu.fontMetrics().elidedText(name,Qt.ElideRight,min(460,self.screen().availableGeometry().width()//2))
+                title=f'{name}    {when(self.app.sessions[key][0]["ts"])}'
+            a=menu.addAction(title.replace('&','&&'))
+            if key: a.setToolTip(session_tip(self.app.data,key))
             a.setCheckable(True)
             a.setChecked(key==self.fixed)
             a.triggered.connect(lambda checked=False,k=key:self.choose(k))
-        menu.exec(self.session.mapToGlobal(self.session.rect().bottomLeft()))
+        try:
+            menu.exec(self.session.mapToGlobal(self.session.rect().bottomLeft()))
+        finally:
+            menu.clear()
 
     def choose(self,k):
         self.fixed=k
@@ -496,7 +514,6 @@ class Floating(QWidget):
 
     def redraw(self):
         k=self.active()
-        self.session.setText((('固定' if self.fixed==k else '会话')+'  '+k[:8]+'  ') if k else '暂无会话')
         data=self.app.data
         net=data.get('network')
         row=self.current_row()
@@ -537,6 +554,12 @@ class Floating(QWidget):
                 if not self.edge and self.drag_offset is None:
                     self.move(max(area.left(),min(self.x(),area.right()-self.width()+1)),
                               max(area.top(),min(self.y(),area.bottom()-self.height()+1)))
+        title=session_title(data,k) if k else '暂无会话'
+        if k and self.fixed==k: title='固定 · '+title
+        width=self.session.width()-self.session.iconSize().width()-16
+        self.session.setText(self.session.fontMetrics().elidedText(title,Qt.ElideRight,width).replace('&','&&'))
+        self.session.setAccessibleName(title)
+        self.session.setToolTip(session_tip(data,k) if k else '切换会话，或自动跟随最新任务')
         ctx='上下文占用 '+pct(context(row))
         self.tab.setAccessibleDescription('，'.join([name+' '+pct(b.get('left')) for _,name,b,_ in reversed(self.meters)]+[ctx]))
         self.face.setAccessibleDescription('，'.join([ctx]+[
@@ -640,11 +663,15 @@ class Sessions(QStyledItemDelegate):
         p.translate(opt.rect.topLeft())
         w=opt.rect.width()
         active=bool(opt.state & QStyle.State_Selected)
-        key,ts,n=index.data(Qt.UserRole)
+        _,ts,n=index.data(Qt.UserRole)
         if active or opt.state & QStyle.State_MouseOver:
             box(p,0,2,w,63,10,'#e9e9ff' if active else '#edf0f7')
-        text(p,13,7,123,23,'会话  '+key[:8],14,PURPLE if active else INK,True)
-        text(p,w-65,9,52,21,f'{n} 轮',12,PURPLE if active else MUTED,align=RIGHT)
+        count=f'{n} 轮'
+        right=QFontMetrics(font(12)).horizontalAdvance(count)+3
+        width=max(0,w-right-34)
+        name=QFontMetrics(font(14,True)).elidedText(index.data(),Qt.ElideRight,width)
+        text(p,13,7,width,23,name,14,PURPLE if active else INK,True)
+        text(p,w-right-13,9,right,21,count,12,PURPLE if active else MUTED,align=RIGHT)
         text(p,14,31,165,24,when(ts,'%Y/%m/%d   %H:%M'),12,MUTED,num=True)
         p.restore()
 
@@ -802,7 +829,7 @@ class History(QWidget):
         self.sessions={}
         self.remote=None
         self.search=QLineEdit()
-        self.search.setPlaceholderText('搜索会话编号')
+        self.search.setPlaceholderText('搜索会话名或编号')
         self.search.setClearButtonEnabled(True)
         self.search.addAction(icon('search'),QLineEdit.LeadingPosition)
         self.search.setStyleSheet('QLineEdit{border:1px solid #dfe3f0;border-radius:9px;background:white;padding:7px;color:#424b63} QLineEdit:focus{border-color:#8782ea}')
@@ -826,8 +853,10 @@ class History(QWidget):
         main.setSpacing(12)
         title=QHBoxLayout()
         self.heading=label('用量历史',20,INK,True)
-        title.addWidget(self.heading)
-        title.addStretch()
+        self.heading.setTextFormat(Qt.PlainText)
+        self.heading.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        self.heading.resizeEvent=lambda event:self.update_heading()
+        title.addWidget(self.heading,1)
         self.stamp=label('',12,MUTED)
         title.addWidget(self.stamp)
         title.addWidget(button(self,'refresh','立即刷新账户额度',app.refresh))
@@ -950,15 +979,17 @@ class History(QWidget):
         self.redraw()
 
     def filter(self):
-        q=self.search.text().strip().lower()
+        q=self.search.text().strip().casefold()
         ls=self.list
         old=ls.verticalScrollBar().value()
         ls.blockSignals(True)
         ls.clear()
         selected=0
         for k,rows in self.sessions.items():
-            if q not in k: continue
-            item=QListWidgetItem()
+            name=session_title(self.app.data,k)
+            if q not in k and q not in name.casefold(): continue
+            item=QListWidgetItem(name)
+            item.setToolTip(session_tip(self.app.data,k))
             item.setData(Qt.UserRole,(k,rows[0]['ts'],len(rows)))
             if k==self.current: selected=ls.count()
             ls.addItem(item)
@@ -970,6 +1001,13 @@ class History(QWidget):
         ls.blockSignals(False)
         self.choose(ls.currentItem())
 
+    def update_heading(self):
+        k=self.current
+        title=session_title(self.app.data,k) if k else '用量历史'
+        self.heading.setAccessibleName(title)
+        self.heading.setToolTip(session_tip(self.app.data,k) if k else '')
+        self.heading.setText(self.heading.fontMetrics().elidedText(title,Qt.ElideRight,self.heading.width()))
+
     def choose(self,item):
         k=item.data(Qt.UserRole)[0] if item else None
         t=self.table
@@ -977,7 +1015,7 @@ class History(QWidget):
         keep=self.rows[old]['turn'] if k==self.current and 0<=old<len(self.rows) else None
         offset=t.horizontalScrollBar().value() if keep else 0
         self.current=k
-        self.heading.setText('会话  '+k[:8] if k else '用量历史')
+        self.update_heading()
         rows=self.sessions.get(k,[])
         d=self.app.data
         net=d.get('network') or {}
@@ -1124,8 +1162,14 @@ class Desktop:
 
     def render(self,data):
         data=attributed(data)
+        sessions=group(data['rows'])
+        changed=self.sessions.keys()!=sessions.keys() or self.data.get('sessionNames')!=data.get('sessionNames')
         self.data=data
-        self.sessions=group(data['rows'])
+        self.sessions=sessions
+        if changed:
+            self.floating.session_menu.close()
+            QToolTip.hideText()
+            if not self.history.isVisible() and self.history.sessions: self.history.redraw()
         self.redraw()
 
     def redraw(self):

@@ -4,6 +4,7 @@ const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { readAccount } = require('./account.cjs');
 const { quotaLayout } = require('./report.cjs');
+const { sessionNames,indexStamp } = require('./session-names.cjs');
 const { defaultDir, ownerKey, withDb, cutoff, history, issue, percent, retention } = require('./meter.cjs');
 const { tasks, quota, enrichTask, observeShort } = require('./tasks.cjs');
 const { createLive } = require('./live.cjs');
@@ -172,15 +173,25 @@ function dashboard(dir, account, checked=Date.now()) {
 // The desktop owns this process. No local HTTP server or listening socket.
 function serve() {
   const dir=defaultDir();
-  let account,checked,busy=false,mtime,previous='',view,network;
+  const relay=process.argv.includes('--relay');
+  let account,checked,busy=false,mtime,previous='',view,network,names,nameRevision;
   const publish=()=>{
-    if (!view) return;
-    const json=JSON.stringify(network?{...view,network}:view);
-    if (json!==previous && !process.argv.includes('--relay')) { process.stdout.write(json+'\n');previous=json; }
+    if (!view || relay) return;
+    // Titles are only added to the local desktop pipe, never to live.update().
+    const json=JSON.stringify({...view,sessionNames:names,network:network||undefined});
+    if (json!==previous) { process.stdout.write(json+'\n');previous=json; }
   };
   const live=createLive(dir,value=>{network=value;publish();});
-  function emit(value) {
+  function emit(value,index) {
     view=value;
+    if (!relay) {
+      const sessions=[...new Set(value.rows.map(r=>r.session))].sort();
+      const revision=JSON.stringify([index,ownerKey(account),sessions]);
+      if (revision!==nameRevision) {
+        names=sessionNames(dir,value.rows);
+        nameRevision=revision;
+      }
+    }
     if (value.error) live.suspend();
     publish();
   }
@@ -188,9 +199,12 @@ function serve() {
     if (!account) return;
     try {
       const path=join(dir,'meter.sqlite');
-      const stamp=statSync(path,{throwIfNoEntry:false})?.mtimeMs;
+      const index=relay?null:indexStamp(dir);
+      const stamp=statSync(path,{throwIfNoEntry:false})?.mtimeMs+':'+index;
       if (!force && stamp===mtime && !view?.rows.some(r=>r.state==='active' && Date.now()-r.updated>1800000)) return;
-      emit(dashboard(dir,account,checked));
+      // Retry a temporarily unreadable index even if its timestamp did not change.
+      if (force) nameRevision=undefined;
+      emit(dashboard(dir,account,checked),index);
       mtime=stamp;
     } catch(e) { issue(dir,'desktop',e);emit({error:'暂时无法读取用量库',rows:[]});mtime=null; }
   }
@@ -212,7 +226,7 @@ function serve() {
     }
     finally { busy=false; }
   }
-  if (!process.argv.includes('--relay'))
+  if (!relay)
     createInterface({input:process.stdin}).on('line',()=>refresh()).on('close',()=>process.exit(0));
   setInterval(tick,1000);
   setInterval(()=>{if (view) live.update(account,view);},2000);

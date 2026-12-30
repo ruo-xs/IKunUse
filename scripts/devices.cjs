@@ -1,13 +1,14 @@
 'use strict';
 const fs = require('node:fs');
 const { defaultDir, ownerKey } = require('../plugins/ikunuse/src/meter.cjs');
+const { historyNames } = require('../plugins/ikunuse/src/session-names.cjs');
 const { device, display, sync, pair, clientPath } = require('../plugins/ikunuse/src/sync.cjs');
 const { readAccount } = require('../plugins/ikunuse/src/account.cjs');
 const { missingIdentity } = require('../plugins/ikunuse/src/identity.cjs');
 const { percent, historyShare } = require('../plugins/ikunuse/src/report.cjs');
 const { initialize, server } = require('./hub.cjs');
 
-function printSummary(result, local) {
+function printSummary(result, local, names={}) {
   if (result.expired || result.future) console.warn('同步端已过期',result.expired,'条，时间超前待重试',result.future,'条。请核对设备时钟。');
   const total = result.devices.reduce((sum,d)=>sum + d.tokens,0);
   console.log('近 7 天已同步、去重的用量合计',total.toLocaleString('en-US'),'token');
@@ -19,7 +20,7 @@ function printSummary(result, local) {
   if (result.history.length) console.log('最近的轮次（最多 100 条）');
   for (const r of result.history) {
     console.log(new Date(r.ts).toLocaleString('zh-CN'), '设备',r.device.slice(0,8),
-      '会话',r.session.slice(0,8),'轮次',r.turn.slice(0,8),
+      '会话',names[r.session] || r.session.slice(0,8),'轮次',r.turn.slice(0,8),
       ['合计','估算','已知部分'][r.observed],r.tokens,'token',
       historyShare(r),r.shared ? '多端上报，已去重':'');
   }
@@ -60,7 +61,7 @@ async function run([command,arg,port]) {
   if (filter && !/^[a-f0-9-]{8,36}$/.test(filter)) throw new Error('请使用设备 ID 前 8 位或完整 ID');
   const result = await sync(dir,account,{manual:true,filter});
   if (!result) throw new Error('当前账户未配对。请先运行 npm run pair，或用 npm run history 查看本机记录');
-  printSummary(result,device(dir));
+  printSummary(result,device(dir),historyNames(dir,account));
 }
 
 if (require.main === module) run(process.argv.slice(2)).catch(e=>{

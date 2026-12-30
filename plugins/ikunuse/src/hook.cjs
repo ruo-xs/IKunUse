@@ -46,7 +46,7 @@ async function handle(event, dir = defaultDir(), read = readAccount, launch) {
   }
   if (![event?.session_id, event?.turn_id].every(id => typeof id === 'string' && id.trim())) return {};
   const name = event.hook_event_name;
-  if (childEvent) event={...event,thread_id:event.thread_id??event.threadId,agent_id:event.agent_id??event.agentId};
+  if (childEvent) event={...event,thread_id:event.thread_id??event.threadId,agent_id:event.agent_id??event.agentId??(event.source?.subagent?'subagent':undefined)};
   if (['UserPromptSubmit','PreModelRequest','PostModelRequest'].includes(name)) {
     if (name !== 'UserPromptSubmit') write(dir,'capture',()=>capture(dir,event));
     if (name === 'PostModelRequest' && !childEvent) write(dir,'attempt',()=>attempts(event,dir));

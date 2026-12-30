@@ -279,3 +279,60 @@ test('同毫秒先到的日志额度不能充当后一条请求的轮末值',asy
   f.tick(2000);f.end();await f.send('Stop',{},async()=>f.account);
   assert.equal(f.row().closing,null);
 });
+
+test('迟写请求发生在累计采样之后，即使早于入库也不可借用早到分母',async t=>{
+  const f=fixture(t);
+  await f.start();
+  f.tick(1000);await f.post('a',5000,5000);
+  f.tick(3000);f.end();
+  await f.send('Stop',{},async()=>({...f.snapshot(76),lifetimeAt:f.base+1500}));
+  f.request('b',5000,10000,2000);
+  await recover(f.dir,f.account,{force:true});
+  assert.equal(f.saved().tokens,10000);
+  assert.equal(f.saved().lifetime,null);
+  assert.equal(f.saved().shares[0].shareTokens,5000);
+});
+
+
+test('中断后直接重放同值 Stop 保留真实终点与原始比例',async t=>{
+  const f=fixture(t);
+  await f.start();
+  f.tick(1000);await f.post('a',5000,5000);
+  f.tick(2000);await f.send('Interrupt',{},async()=>f.snapshot(79,1005000));
+  f.tick(4000);await f.send('Stop',{},async()=>f.snapshot(76,1040000));
+  const row=f.row();
+  assert.equal(row.state,'done');
+  assert.equal(row.closing,79);
+  assert.equal(row.ended,f.base+2000);
+  assert.equal(f.saved().lifetime,1005000);
+});
+
+test('完整补采先于首个真实 Stop，仍接收同轮的原始账户快照',async t=>{
+  const f=fixture(t);
+  await f.start();
+  f.tick(1000);await f.post('a',10000,10000);
+  f.tick(2000);f.end();
+  await recover(f.dir,f.account);
+  assert.equal(f.row().closing,null);
+  f.tick(2500);await f.send('Stop');
+  assert.equal(f.row().closing,76);
+  assert.equal(f.saved().lifetime,1025000);
+  f.tick(5000);await f.send('Stop',{},async()=>f.snapshot(70,1040000));
+  assert.equal(f.row().closing,76);
+  assert.equal(f.saved().lifetime,1025000);
+});
+
+test('首次身份查询超时，五分钟后只补核验，保留原结束时间与未知余额',async t=>{
+  const f=fixture(t);
+  await f.start();
+  f.tick(1000);await f.post('a',10000,10000);
+  f.tick(2000);f.end();
+  await f.send('Stop',{},async()=>({error:'timeout'}));
+  assert.equal(f.row().state,'pending');
+  f.tick(302000);await f.send('Stop',{},async()=>f.snapshot(60,1040000));
+  assert.equal(f.row().state,'done');
+  assert.equal(f.row().updated,f.base+2000);
+  assert.equal(f.saved().ts,f.base+2000);
+  assert.equal(f.saved().lifetime,null);
+  assert.equal(f.row().closing,null);
+});

@@ -4,7 +4,7 @@ const https = require('node:https');
 const { join } = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isIPv4 } = require('node:net');
-const { withDb, ensureHistory, ownerKey, key, retention, cutoff } = require('./meter.cjs');
+const { withDb, ensureHistory, ownerKey, key, retention, cutoff, count } = require('./meter.cjs');
 const { progressReader,windowFor,legacyWindow } = require('./weekly.cjs');
 
 const batchSize = 100;
@@ -42,18 +42,32 @@ function pairing(dir, account) {
   return cfg.owner === ownerKey(account) ? cfg : null;
 }
 
+// A malformed or out-of-range local correction must not block unrelated turns.
+function validCorrection(r,c) {
+  return !!c && Object.keys(c).every(k=>['base','added','requests','lastAt','closedAt'].includes(k)) &&
+    r.observed===1 && count(c.base)>0 && count(c.added)>0 && count(c.requests)>0 &&
+    c.base+c.added===r.tokens && count(c.lastAt)>0 && count(c.closedAt)>0 &&
+    c.lastAt<=c.closedAt && c.closedAt-c.lastAt<=retention &&
+    (!r.from || c.lastAt>=r.from) && c.closedAt<=Math.max(r.ts,r.until||0) &&
+    Math.abs(c.closedAt-r.ts)<=retention;
+}
+
 // A receipt covers the transmitted revision only. A changed request, task,
 // window or history row remains eligible even if an older upload finishes last.
 function pending(dir, cfg, mode, delivered, learned) {
   const target=key([cfg.owner,cfg.ca,cfg.host,cfg.port]);
   const now=Date.now(),since=now-retention;
   return withDb(dir,db=>{
-    ensureHistory(db,cutoff(dir));
+    const localCutoff=cutoff(dir);
+    ensureHistory(db,localCutoff);
     db.exec('CREATE TABLE IF NOT EXISTS deliveries (target TEXT,protocol INTEGER,session TEXT,turn TEXT,kind TEXT,stamp TEXT,ts INTEGER,PRIMARY KEY(target,protocol,session,turn,kind));'+
       'CREATE TABLE IF NOT EXISTS protocols (target TEXT PRIMARY KEY,version INTEGER)');
     if (learned!=null) db.prepare('INSERT OR REPLACE INTO protocols VALUES(?,?)').run(target,learned);
     if (mode==null) mode=db.prepare('SELECT version FROM protocols WHERE target=?').get(target)?.version??2;
-    db.prepare('DELETE FROM deliveries WHERE ts<?').run(since);
+    const receiptCutoff=Math.max(localCutoff,since);
+    db.prepare('DELETE FROM deliveries WHERE ts<?').run(receiptCutoff);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipts'").get())
+      db.prepare('DELETE FROM receipts WHERE ts<?').run(receiptCutoff);
     if (delivered?.length) {
       const ack=db.prepare('INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?,?,?,?)');
       db.exec('BEGIN IMMEDIATE');
@@ -109,7 +123,7 @@ function pending(dir, cfg, mode, delivered, learned) {
         if (w?.end===r.updated) data.weekly=legacyWindow(w);
         if(mode===2) {
           data.evidence={revision:r.revision||0,state:r.state,confirmed:observed===0 && !!r.confirmed,window:w};
-          if (observed===1 && r.correction && r.correction.base+r.correction.added===tokens)
+          if (validCorrection(data,r.correction))
             data.evidence.correction=r.correction;
         }
       }
@@ -230,4 +244,4 @@ async function pair(dir, account, path) {
   fs.renameSync(tmp,clientPath(dir));
 }
 
-module.exports = { device, display, sync, pair, pairing, clientPath, config, batchSize, labelPattern, hex };
+module.exports = { validCorrection, device, display, sync, pair, pairing, clientPath, config, batchSize, labelPattern, hex };

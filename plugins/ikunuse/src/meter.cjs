@@ -211,7 +211,7 @@ function measureRequests(requests,closedAt,truncated=false) {
   if (complete) result.prefixes=rows.slice(0,-1).filter(r=>r.aggregate!=null).map(r=>r.aggregate);
   if (!tail.length) {
     result.thread=anchor.thread;
-    result.confirmed=stable;
+    result.confirmed=stable && ordered && result.lastRequest<=closedAt;
   } else {
     result.observed=true;
     result.partial=missing || !stable;
@@ -301,6 +301,7 @@ async function transcript(event, trace, headerOnly=false) {
     if (closed) {closedAt=count(Date.parse(entry.timestamp));continue;}
     if (started) {
       segment++;
+      result.startedAt??=count(Date.parse(entry.timestamp));
       closedAt=null;
       result.limits=result.limitsAt=null;
     }

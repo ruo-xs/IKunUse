@@ -156,7 +156,8 @@ function saveTurn(db,row,meta,meter,at,fresh,lifetime) {
   const sameEnd=prev && meter.lastRequest && meter.lastRequest<=prev.ts &&
     meter.prefixes?.includes(prev.tokens);
   const repair=rank===1 && sameEnd && meter.correction?.base===prev.tokens;
-  const value=fresh ? lifetime : sameEnd ? prev.lifetime : null;
+  const withinSnapshot=sameEnd && meter.lastRequest<=(meta.lifetimeAt??prev.ts);
+  const value=fresh ? lifetime : withinSnapshot ? prev.lifetime : null;
   const denominator=count(value)>0 && value>=tokens ? value : null;
   let changes=0;
   if (repair || (sameEnd && rank===0 && tokens>prev.tokens)) {
@@ -196,8 +197,9 @@ function track(dir,event,record,account,launch,claim) {
     tasks(db,since);
     if (claim && !db.prepare('DELETE FROM closing WHERE scope=? AND id=?').run(scope,claim.id).changes) return;
     if (ok) ensureLocalHistory(db,since,true);
+    const started=final || post ? (record.startedAt<=now?record.startedAt:null) : now;
     const added=db.prepare(`INSERT OR IGNORE INTO tasks(scope,session,turn,owner,started,updated,state)
-      VALUES(?,?,?,?,?,?,'active')`).run(scope,key([event.session_id]),key([event.turn_id]),owner,now,now).changes;
+      VALUES(?,?,?,?,?,?,'active')`).run(scope,key([event.session_id]),key([event.turn_id]),owner,started??null,now).changes;
     let tokens=count(record.tokens);
     if (post && tokens===null) tokens=db.prepare('SELECT sum(tokens) n FROM attempts WHERE turn=?').get(scope).n;
     const used=(post ? total(event.token_usage) : null) ?? count(record.contextUsed);
@@ -215,18 +217,22 @@ function track(dir,event,record,account,launch,claim) {
       db.prepare('DELETE FROM closing WHERE scope=?').run(scope);
     }
     let saved;
+    // A full-file scan can run just before the hook starts as well as during
+    // its account read. Never attach a later replay to an old restored task.
+    const firstAfterScan=claim && meta.awaitingStop && claim.entered>=meta.awaitingStop &&
+      claim.entered-meta.awaitingStop<=10000 && record.closedAt===meta.awaitingStop;
     const inFlight=claim && meta.recovered===claim.id;
+    const verifiedLater=ok && old.state==='pending' && !resume;
+    if (final) delete meta.awaitingStop;
     const legacy=ok && added && db.prepare('SELECT 1 FROM history WHERE owner=? AND session=? AND turn=?')
       .get(owner,old.session,old.turn);
-    const fresh=ok && !legacy && !meta.live && (old.state==='active' || old.state==='pending' || resume || inFlight);
+    const fresh=ok && !legacy && !meta.live && (old.state==='active' || resume || inFlight || firstAfterScan);
     if (ok) {
-      const measured=saveTurn(db,{...old,owner},meta,record,now,fresh,account.lifetime);
+      const measured=saveTurn(db,{...old,owner},meta,record,verifiedLater?old.updated:now,fresh,account.lifetime);
       saved=measured.saved;
       if (saved) tokens=saved.tokens;
     }
-    const replace=fresh || resume || old.state==='active' ||
-      (ok && old.state==='interrupted' && state==='done');
-    if (replace) {
+    if (fresh || resume || old.state==='active') {
       const week=fresh ? closingSample(record,account,now,meta.segmentAt??old.started) : {};
       if (fresh) {
         meta.live=now;
@@ -240,6 +246,12 @@ function track(dir,event,record,account,launch,claim) {
       db.prepare(`UPDATE tasks SET owner=coalesce(owner,?),updated=?,state=?,tokens=coalesce(?,tokens),
         used=coalesce(?,used),capacity=coalesce(?,capacity),endLeft=?,endReset=? WHERE scope=?`)
         .run(owner,now,state,tokens,used,cap,week.left??null,week.reset??null,scope);
+    } else if (verifiedLater) {
+      db.prepare('UPDATE tasks SET state=?,owner=coalesce(owner,?),tokens=coalesce(?,tokens) WHERE scope=?')
+        .run(state,owner,tokens,scope);
+    } else if (ok && old.state==='interrupted' && state==='done') {
+      // A matching Stop only confirms the interrupt. It is not another sample.
+      db.prepare("UPDATE tasks SET state='done',tokens=coalesce(?,tokens) WHERE scope=?").run(tokens,scope);
     } else if (ok && saved && tokens!==old.tokens) {
       db.prepare('UPDATE tasks SET tokens=? WHERE scope=?').run(tokens,scope);
     }
@@ -294,6 +306,7 @@ function restoreTasks(db,since) {
         week?.left??null,week?.reset??null);
       if (resume) db.prepare('UPDATE tasks SET startOwner=NULL,startLeft=NULL,startReset=NULL,sampled=NULL WHERE scope=?').run(scope);
       if (completed) {
+        if (old?.state==='active' && !meta.live) meta.awaitingStop=t.done;
         meta.recovered=db.prepare('SELECT id FROM closing WHERE scope=?').get(scope)?.id;
         meta.ended=week ? t.weekAt : undefined;
         meta.source=week ? 'log' : undefined;

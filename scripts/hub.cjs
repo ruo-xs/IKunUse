@@ -78,8 +78,8 @@ function ingest(hub, {owner, device, rows, query, filter, signals=[], live}) {
       const statuses=rows.map(r=>{
         if (r.ts<now-retention) return 'expired';
         if (r.ts>now+300000 || r.until>now+300000 || r.evidence?.correction?.closedAt>now+300000) return 'future';
-        save(device.id,r);
-        state.record(device.id,r,true);
+        const changed=save(device.id,r);
+        state.record(device.id,r,true,changed);
         return 'ok';
       });
       const acknowledged=signals.map(r=>{

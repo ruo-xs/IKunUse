@@ -244,3 +244,70 @@ for (const pause of [true,false]) test(pause?'双端真实中断再继续，暂�
     assert.deepEqual(shares[id('one')].segments,[[base,base+300000],[base+600000,base+900000]]);
   } else assert.equal(shares[id('one')],undefined);
 });
+
+test('仅收到 Stop 时沿用日志开始时间，缺少起点也能上传修正且不阻塞同批任务',async t=>{
+  const {dir,file}=await setup(t);
+  const folder=join(dir,'only-stop');
+  await pair(folder,account,file);
+  const {handle}=require('../plugins/ikunuse/src/hook.cjs');
+  const log=(time,type,payload)=>JSON.stringify({type,payload,timestamp:new Date(base+time).toISOString()});
+  for(const [session_id,started] of [['with-start',true],['without-start',false]]){
+    const transcript_path=join(folder,session_id+'.jsonl');
+    const turn_id='turn';
+    const record={thread_id:session_id,turn_id,usage:{total_tokens:5000}};
+    fs.writeFileSync(transcript_path,[
+      log(0,'session_meta',{id:session_id,creator_user_id:account.userId,creator_account_id:account.accountId}),
+      started?log(1,'event_msg',{type:'task_started',turn_id}):'',
+      log(100,'token_usage_record',{...record,response_id:'first',turn_token_usage:record.usage}),
+      log(200,'token_usage_record',{...record,response_id:'last'}),
+      log(300,'event_msg',{type:'task_complete',turn_id})
+    ].join('\n'));
+    await handle({session_id,turn_id,transcript_path,hook_event_name:'Stop'},folder,async()=>account);
+    const start=withDb(folder,db=>db.prepare('SELECT started FROM tasks WHERE session=?').get(key([session_id])).started);
+    assert.equal(start,started?base+1:null);
+  }
+  const out=await sync(folder,account,{manual:true});
+  assert.deepEqual(out.history.map(h=>h.tokens),[10000,10000]);
+});
+
+
+test('旧设备时钟偏快的低修订不能结束另一台设备的同轮新运行段',async t=>{
+  const {post}=await setup(t);
+  const newer=modern('stale',4);
+  await post(b,[newer]);
+  const start=base+910000;
+  const running={...active('stale',8),started:start,ts:start+1};
+  await post(a,[],[running]);
+  const stale={...modern('stale',2),ts:base+970000,until:base+970000};
+  const report=await post(b,[stale]);
+  assert.deepEqual(report.weekly.pending,[[start,null]]);
+});
+
+test('Stop 先读到稳定前缀，补齐结束日志后本地和远端都能纠正，旧回执按本机保留期清理',async t=>{
+  const {dir,file}=await setup(t),local=join(dir,'ikunuse');
+  const {handle}=require('../plugins/ikunuse/src/hook.cjs');
+  const {recover}=require('../plugins/ikunuse/src/recover.cjs');
+  await pair(local,account,file);
+  const session_id='delay',turn_id='turn',transcript_path=join(dir,'sessions','delay.jsonl');
+  fs.mkdirSync(join(dir,'sessions'));
+  fs.writeFileSync(join(local,'storage.json'),JSON.stringify({retentionDays:1}));
+  withDb(local,db=>{
+    db.exec('CREATE TABLE receipts(target TEXT,session TEXT,turn TEXT,ts INTEGER,tokens INTEGER,lifetime INTEGER,observed INTEGER,PRIMARY KEY(target,session,turn))');
+    db.prepare('INSERT INTO receipts VALUES(?,?,?,?,?,?,?)').run('v1','s','t',base-2*86400000,5000,1025000,0);
+  });
+  const log=(time,type,payload)=>fs.appendFileSync(transcript_path,JSON.stringify({type,payload,timestamp:new Date(base+time).toISOString()})+'\n');
+  log(0,'session_meta',{id:session_id,creator_user_id:account.userId,creator_account_id:account.accountId});
+  log(1,'event_msg',{type:'task_started',turn_id});
+  const record={thread_id:session_id,turn_id,usage:{total_tokens:5000}};
+  log(100,'token_usage_record',{...record,response_id:'first',turn_token_usage:record.usage});
+  await handle({session_id,turn_id,transcript_path,hook_event_name:'Stop'},local,async()=>account);
+  const query=()=>sync(local,account,{manual:true});
+  assert.equal((await query()).history[0].tokens,5000);
+  log(200,'token_usage_record',{...record,response_id:'last'});
+  log(300,'event_msg',{type:'task_complete',turn_id});
+  await recover(local,account);
+  assert.equal(history(local,account)[0].tokens,10000);
+  assert.equal((await query()).history[0].tokens,10000);
+  assert.equal((await query()).accepted,0);
+  assert.equal(withDb(local,db=>db.prepare('SELECT count(*) n FROM receipts').get().n),0);
+});

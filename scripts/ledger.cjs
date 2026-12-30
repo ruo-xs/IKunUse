@@ -1,5 +1,6 @@
 'use strict';
 const {retention,count,key}=require('../plugins/ikunuse/src/meter.cjs');
+const {validCorrection}=require('../plugins/ikunuse/src/sync.cjs');
 const {validWindow}=require('../plugins/ikunuse/src/weekly.cjs');
 
 const only=(v,names)=>Object.keys(v).every(k=>names.includes(k));
@@ -11,13 +12,7 @@ function validEvidence(r){
       typeof e.confirmed!=='boolean' || (e.confirmed && r.observed!==0)) return false;
   if (e.window!=null && (r.observed===2 || !validWindow(e.window,r.tokens) ||
       !(e.window.end<=r.until) || (r.from && e.window.start<r.from))) return false;
-  const c=e.correction;
-  return c==null || (only(c,['base','added','requests','lastAt','closedAt']) &&
-    r.observed===1 && count(c.base)>0 && count(c.added)>0 && count(c.requests)>0 &&
-    c.base+c.added===r.tokens && count(c.lastAt)>0 && count(c.closedAt)>0 &&
-    c.lastAt<=c.closedAt && c.closedAt-c.lastAt<=retention &&
-    (!r.from || c.lastAt>=r.from) && c.closedAt<=Math.max(r.ts,r.until||0) &&
-    Math.abs(c.closedAt-r.ts)<=retention);
+  return e.correction==null || validCorrection(r,e.correction);
 }
 
 function createLedger(db,now){
@@ -104,27 +99,28 @@ function writer(db,owner,now){
     const match=rows.filter(v=>v.tokens===best.tokens).sort(bestWindow)[0];
     update.run(best.ts,best.tokens,best.lifetime,best.observed,...k);
     week.run(...k,best.tokens,match.from??null,match.window?JSON.stringify(match.window):null,match.device,match.until||0);
+    return true;
   };
 }
 
 // States increase from open to awaiting the HTTPS receipt, then settled.
 // A later revision may open another interval with exactly the same token count.
+const OPEN=0, AWAITING=1, SETTLED=2;
 function lifecycle(db,owner,now){
   const get=db.prepare('SELECT revision,ts,started,phase FROM activity WHERE owner=? AND session=? AND turn=? AND device=?');
   const has=db.prepare('SELECT h.ts,o.device FROM history h JOIN origins o USING(owner,session,turn) WHERE h.owner=? AND h.session=? AND h.turn=?');
   const settleMirrors=db.prepare('UPDATE activity SET phase=2 WHERE owner=? AND session=? AND turn=? AND device<>? AND phase<2 AND ts<=?');
   const put=db.prepare('INSERT OR REPLACE INTO activity VALUES(?,?,?,?,?,?,?,?)');
-  function record(device,r,receipt=false){
+  function record(device,r,receipt=false,changed=false){
     const ts=receipt?Math.max(r.ts,r.until||0):r.ts;
     const revision=receipt?r.evidence?.revision||0:r.revision||0;
     if (ts<now-retention || ts>now+300000) return;
     const k=[owner,r.session,r.turn];
     const prior=get.get(...k,device);
-    let phase=receipt?2:r.state==='active'?0:r.tokens==null?2:1;
-    if (receipt) settleMirrors.run(...k,device,ts);
-    else {
+    let phase=receipt?SETTLED:r.state==='active'?OPEN:r.tokens==null?SETTLED:AWAITING;
+    if (!receipt) {
       const old=has.get(...k);
-      if (old?.ts>=ts && (!revision || (old.device!==device && !prior))) phase=2;
+      if (old?.ts>=ts && (!revision || (old.device!==device && !prior))) phase=SETTLED;
     }
     if (prior){
       if (prior.revision>revision) return;
@@ -134,6 +130,7 @@ function lifecycle(db,owner,now){
         if (ts===prior.ts && phase<=prior.phase) return;
       }
     }
+    if (receipt && changed) settleMirrors.run(...k,device,ts);
     const start=r.started??r.from??prior?.started??ts;
     put.run(...k,device,revision,ts,start,phase);
   }
@@ -154,7 +151,7 @@ function lifecycle(db,owner,now){
     const saved=get.get(owner,r.session,r.turn,device);
     if (!saved) return true;
     if (saved.revision>(r.revision||0) || (r.state==='active' && saved.ts>r.ts && !r.revision)) return false;
-    return r.state!=='active' || saved.phase===0;
+    return r.state!=='active' || saved.phase===OPEN;
   }
   return {record,pending,visible};
 }

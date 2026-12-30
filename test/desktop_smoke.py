@@ -175,6 +175,27 @@ assert ui.history.periods.isVisible() and not ui.history.chart.isVisible()
 assert ui.history.periods.rowCount()==2
 assert [ui.history.periods.item(i,1).text() for i in range(2)]==['≈2%','均速≈3%']
 assert [ui.history.periods.item(i,2).text() for i in range(2)]==['—','0 个百分点']
+# Changing plans while viewing a split turn must also close its open breakdown.
+by_plan=dict(dual,rows=[dict(rows[0],shortOpening=60,shortClosing=96,shortStartReset=previous,shortEndReset=short_reset),*rows[1:]],
+             fiveHour=dict(five,shares={'111111110':split}))
+ui.render(dict(by_plan,quotaLayout='week'))
+assert [item[0] for item in ui.floating.meters]==['week'] and ui.floating.size()==base_size
+assert table.isColumnHidden(8) and table.isColumnHidden(9) and table.item(0,9) is None
+assert table.item(0,6).text()=='≈0.25%' and table.item(0,3).text()=='0.1%'
+assert ui.history.chart.isVisible() and not ui.history.periods_button.isVisible() and not ui.history.periods.rowCount()
+for widget in (ui.floating.tab,ui.floating.face,ui.history.quota):
+    assert '5 小时' not in widget.accessibleDescription()
+assert '5 小时' not in ui.history.note.text()+ui.history.trend_title.text()
+ui.render(dict(by_plan,quotaLayout='dual',short=None))
+assert [item[0] for item in ui.floating.meters]==['short','week']
+assert '5 小时剩余 —' in ui.floating.tab.accessibleDescription()
+assert table.item(0,8).text()=='60%  跨期  96%' and ui.history.periods_button.isVisible()
+ui.render(dict(data,quotaLayout='dual',week=None,short=dict(left=99,reset=now//1000-1)))
+assert all(not table.isColumnHidden(i) for i in (5,6,8,9))
+assert '5 小时剩余 —' in ui.history.quota.accessibleDescription() and '周额度剩余 —' in ui.history.quota.accessibleDescription()
+assert table.item(0,8).text()=='—' and table.item(0,9).text()=='缺少样本'
+ui.render(dict(by_plan,quotaLayout='dual'))
+assert '52%' in ui.floating.tab.accessibleDescription()
 table.selectRow(1)
 assert ui.history.chart.isVisible() and not ui.history.periods_button.isVisible()
 table.selectRow(0)
@@ -382,6 +403,14 @@ assert table.item(0,9).text()=='待结算' and ui.floating.current_row().get('sh
 ui.render(dict(dual,network=dict(network,fiveHour=remote_five)))
 assert table.item(0,8).text()=='60%  →  52%' and table.item(0,9).text()=='≈2%'
 assert '52%' in ui.history.period.text() and '62%' in ui.history.period.text()
+ui.render(dict(dual,quotaLayout='week',network=dict(network,fiveHour=remote_five)))
+assert table.isColumnHidden(9) and '5 小时' not in ui.history.period.text()+ui.history.note.text()
+assert '62%' in ui.history.period.text() and not ui.history.periods_button.isVisible()
+ui.render(dict(dual,quotaLayout='week',network=dict(network,shortUpgradeRequired=True)))
+assert '5 小时' not in ui.history.device_status.text() and table.isColumnHidden(8)
+ui.render(dict(data,quotaLayout='dual',network=dict(network,shortUpgradeRequired=True)))
+assert '5 小时' in ui.history.device_status.text() and '升级' in table.item(0,9).text()
+assert '52%' in ui.history.period.text()
 ui.render(dict(data,network=dict(network,fiveHour=remote_five)))
 assert table.item(0,8).text()=='60%  →  52%' and '5 小时' not in ui.history.quota.accessibleDescription()
 ui.render(dict(dual,network=dict(network,fiveHour=dict(remote_five,shares={},truncated=True))))

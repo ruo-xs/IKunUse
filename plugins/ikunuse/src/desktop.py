@@ -106,7 +106,7 @@ def short_estimate(r,data,detail=False):
     net=data.get('network') or {}
     if net and net.get('status')!='online':
         return '同步离线' if net.get('status')=='offline' else '等待同步'
-    if net.get('shortUpgradeRequired') and current_balance(data,'short'): return '需升级同步服务'
+    if net.get('shortUpgradeRequired') and 'short' in quota_keys(data): return '需升级同步服务'
     if r['state'] in ('active',*UNSETTLED) or r.get('shortPending') or r.get('shortWaiting'):
         return '本轮或重叠任务尚未结算，等待任务结束或同步。' if detail else '待结算'
     s=r.get('shortAllocation')
@@ -227,11 +227,23 @@ def current_balance(data,key):
     if reset is not None and (type(reset) not in (int,float) or not datetime.now().timestamp()<reset<float('inf')): return {}
     return balance
 
+def quota_keys(data,rows=()):
+    layout=data.get('quotaLayout')
+    if layout=='week': return ('week',)
+    if layout=='dual': return ('short','week')
+    # Other plans and older workers follow the available windows and session evidence.
+    if not current_balance(data,'short') and not any(
+        r.get('shortOpening') is not None or r.get('shortClosing') is not None or r.get('shortAllocation') for r in rows):
+        return ('week',)
+    if current_balance(data,'week') or any(
+        r.get('opening') is not None or r.get('closing') is not None or r.get('allocation') for r in rows):
+        return ('short','week')
+    return ('short',)
+
 def quotas(data):
-    short,week=current_balance(data,'short'),current_balance(data,'week')
-    items=[('short','5 小时剩余',short,BLUE)] if short else []
-    if week or not short: items.append(('week','周额度剩余',week,TEAL))
-    return items
+    keys=quota_keys(data)
+    return [(key,name,current_balance(data,key),color) for key,name,color in
+            [('short','5 小时剩余',BLUE),('week','周额度剩余',TEAL)] if key in keys]
 
 def reset_at(balance):
     return when(balance['reset']*1000)+' 重置' if balance.get('reset') else '重置时间未知'
@@ -904,7 +916,7 @@ class History(QWidget):
         if online:
             status=f"在线设备  {net['online']} 台  ·  进行中 {net['active']} 项"
             if net.get('upgradeRequired'): status+='\n请升级同步服务至 2.0.0'
-            if net.get('shortUpgradeRequired') and current_balance(d,'short'):
+            if net.get('shortUpgradeRequired') and 'short' in quota_keys(d):
                 status+='\n5 小时估算需升级服务至 2.1.0'
         else:
             status=NETWORK.get(net.get('status'),'仅本机记录' if d else '正在读取设备状态')
@@ -969,21 +981,17 @@ class History(QWidget):
         rows=self.sessions.get(k,[])
         d=self.app.data
         net=d.get('network') or {}
-        short=current_balance(d,'short')
-        show_short=bool(short) or any(r.get('shortOpening') is not None or r.get('shortClosing') is not None
-                                     or r.get('shortAllocation') for r in rows)
-        show_week=not show_short or bool(current_balance(d,'week')) or any(
-            r.get('opening') is not None or r.get('closing') is not None or r.get('allocation') for r in rows)
+        keys=quota_keys(d,rows)
+        show_short,show_week='short' in keys,'week' in keys
         if self.remote:
-            snapshots=[]
-            remote_short=current_balance(self.remote,'short')
-            if remote_short: snapshots.append('5 小时 '+pct(remote_short['left']))
-            if self.remote.get('left') is not None or not snapshots: snapshots.append('周 '+pct(self.remote.get('left')))
+            remote=dict(quotaLayout=d.get('quotaLayout'),short=self.remote.get('short'),week=dict(left=self.remote.get('left')))
+            snapshots=[('5 小时 ' if key=='short' else '周 ')+pct(balance.get('left'))
+                       for key,_,balance,_ in quotas(remote)]
             self.period.setText('该设备剩余快照  '+'  ·  '.join(snapshots))
         else:
             self.period.setText(session_quota(rows,d) if show_week else '')
         self.quota.redraw()
-        display=(show_short,show_week,bool(short),net.get('status'),net.get('shortUpgradeRequired'),
+        display=(keys,'short' in quota_keys(d),net.get('status'),net.get('shortUpgradeRequired'),
                  ((net or d).get('fiveHour') or {}).get('truncated'))
         if rows and rows==self.rows and display==self.display:
             self.detail()
@@ -1034,7 +1042,7 @@ class History(QWidget):
         net=self.app.data.get('network') or {}
         five=(net or self.app.data).get('fiveHour') or {}
         r=self.rows[i] if 0<=i<len(self.rows) else {}
-        periods=(r.get('shortAllocation') or {}).get('periods',[])
+        periods=[] if self.table.isColumnHidden(8) else (r.get('shortAllocation') or {}).get('periods',[])
         self.periods_button.setVisible(bool(periods))
         if not periods: self.periods_button.setChecked(False)
         self.periods.setRowCount(len(periods))

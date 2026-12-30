@@ -8,6 +8,9 @@ const {track,sample,observeShort}=require('../plugins/ikunuse/src/tasks.cjs');
 const {dashboard}=require('../plugins/ikunuse/src/dashboard.cjs');
 const {turnKey,attempts,key}=require('../plugins/ikunuse/src/meter.cjs');
 const {handle}=require('../plugins/ikunuse/src/hook.cjs');
+const {snapshot}=require('../plugins/ikunuse/src/account.cjs');
+const {accountText,report}=require('../plugins/ikunuse/src/report.cjs');
+const {frame}=require('../plugins/ikunuse/src/live.cjs');
 
 const start=1800000000000,reset=start/1000+3600;
 const account={userId:'fixture',accountId:'workspace',lifetime:1040000};
@@ -32,6 +35,34 @@ function fixture(t) {
   };
   return {dir,begin,stop,advance:ms=>{now+=ms;},view:a=>dashboard(dir,a)};
 }
+
+test('套餐切换只改变本机显示，保留同一轮的双额度、占比和同步数据',async t=>{
+  const f=fixture(t);
+  await f.begin('A',read(60,80));
+  f.advance(7000);
+  f.stop('A',10000,read(52,76));
+  const a=read(52,76);
+  const {quotaLayout, ...original}=f.view(a);
+  assert.equal(quotaLayout,'auto');
+  assert.ok(original.fiveHour.shares[original.rows[0].session+original.rows[0].turn]);
+  const send=view=>frame('owner',{id:'device'},view);
+  for (const plan of ['pro','ProLite','pro_lite','PRO-LITE',' Pro Lite ']) {
+    const login=snapshot({account:{...account,type:'chatgpt',planType:plan}},{rateLimits:a.limits});
+    const user={...a,plan:login.plan};
+    const view=f.view(user);
+    assert.deepEqual(view,{...original,quotaLayout:'week'});
+    assert.equal(send(view),send(original));
+    assert.match(accountText(user),/周额度/);
+    assert.doesNotMatch(accountText(user),/5小时/);
+    assert.doesNotMatch(report({...account,tokens:100,limits:a.limits},{...user,limits:null}),/5小时/);
+  }
+  const plus=snapshot({account:{...account,type:'chatgpt'}},{rate_limits:{plan_type:'PLUS'}});
+  assert.deepEqual(f.view({...a,plan:plus.plan}),{...original,quotaLayout:'dual'});
+  assert.equal(f.view(plus).quotaLayout,'dual');
+  assert.match(accountText(plus),/5小时额度 —.*周额度 —/);
+  assert.match(accountText({...read(0,76),plan:'plus'}),/5小时额度已用 100%.*周额度已用 24%/);
+  assert.deepEqual(f.view({...a,plan:'business'}),{...original,quotaLayout:'auto'});
+});
 
 test('仅 5 小时的账号显示当轮起止、耗尽与历史估算，下一周期不滥用旧额度',async t=>{
   const f=fixture(t);

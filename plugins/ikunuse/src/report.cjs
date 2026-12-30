@@ -1,6 +1,7 @@
 'use strict';
 const { count, percent } = require('./meter.cjs');
 const { missingIdentity } = require('./identity.cjs');
+const { quota } = require('./short-samples.cjs');
 const fmt = n => n.toLocaleString('en-US');
 function historyShare(row) {
   const shares=row.shares || [];
@@ -23,15 +24,30 @@ function contextText(meter) {
   return model + '上下文约 ' + fmt(used) + ' / ' + fmt(size) + ' token（' + share + '）';
 }
 
-function windows(limits) {
-  return ['primary', 'secondary'].map((slot, i) => {
-    const w = limits?.[slot];
-    const used = w?.usedPercent ?? w?.used_percent;
-    if (!Number.isFinite(used) || used < 0) return;
-    const mins = w.windowDurationMins ?? w.window_minutes;
+// Only presentation depends on the plan. Both windows remain available to the ledger.
+function quotaLayout(plan) {
+  const name=typeof plan==='string' ? plan.trim().toLowerCase() : '';
+  if (/^pro(?:[ _-]?lite)?$/.test(name)) return 'week';
+  return name==='plus' ? 'dual' : 'auto';
+}
+
+function windows(limits,plan,placeholders=false) {
+  const layout=quotaLayout(plan);
+  let slots=[limits?.primary,limits?.secondary];
+  if (layout!=='auto') {
+    slots=(layout==='dual' ? [300,10080] : [10080]).map(minutes=>{
+      const balance=quota(limits,minutes);
+      return {windowDurationMins:minutes,resetsAt:balance?.reset,
+        usedPercent:balance ? Number((100-balance.left).toFixed(6)) : null};
+    });
+  }
+  return slots.map((w,i) => {
+    const mins=w?.windowDurationMins ?? w?.window_minutes;
     const label = !count(mins) ? ['主窗口', '次窗口'][i] :
       mins === 10080 ? '周额度' : mins % 60 ? mins + '分钟额度' : mins / 60 + '小时额度';
-    const reset = w.resetsAt ?? w.resets_at;
+    const used=w?.usedPercent ?? w?.used_percent;
+    if (!Number.isFinite(used) || used < 0) return placeholders && layout!=='auto' ? label+' —' : undefined;
+    const reset=w.resetsAt ?? w.resets_at;
     const date = new Date(reset * 1000);
     const when = count(reset) && Number.isFinite(date.getTime()) ?
       '（' + date.toLocaleString('zh-CN', { month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23' }) + ' 重置）' : '';
@@ -41,7 +57,7 @@ function windows(limits) {
 
 function accountText(account) {
   return [account.plan, count(account.lifetime) !== null ? '账户累计 ' + fmt(account.lifetime) + ' token' : '账户累计不可用',
-    windows(account.limits) || '订阅额度不可用', account.error || missingIdentity('CLI ',account)].filter(Boolean).join(' · ');
+    windows(account.limits,account.plan,true) || '订阅额度不可用', account.error || missingIdentity('CLI ',account)].filter(Boolean).join(' · ');
 }
 
 function verified(meter, account) {
@@ -68,7 +84,7 @@ function report(meter, account, interrupted = false) {
     return parts.join(' · ') + ' · 登录账户与会话不符（用户 ID 不同），未关联订阅';
   if (meter.accountId && account.accountId && meter.accountId !== account.accountId)
     return parts.join(' · ') + ' · 登录账户与会话不符（工作区 ID 不同），未关联订阅';
-  const fallback = windows(meter.limits);
+  const fallback = windows(meter.limits,account.plan);
   if (!verified(meter, account)) {
     const reasons = [meter.headerTooLarge ? '会话日志首行超限' : missingIdentity('会话',meter),
       missingIdentity('CLI ',account), account.error];
@@ -80,9 +96,9 @@ function report(meter, account, interrupted = false) {
   if (ratio) {
     parts.push('占账户累计 ' + ratio + '（快照 ' + fmt(account.lifetime) + '，可能延迟）');
   } else if (tokens !== null) parts.push(count(account.lifetime) == null ? '账户累计不可用' : '账户累计占比待同步');
-  const current = windows(account.limits);
+  const current = windows(account.limits,account.plan);
   parts.push(current || (fallback ? '会话快照 ' + fallback : '订阅额度不可用'));
   if (account.error) parts.push(account.error);
   return parts.join(' · ');
 }
-module.exports = { report, accountText, percent, historyShare, windows, verified };
+module.exports = { report, accountText, percent, historyShare, windows, verified, quotaLayout };

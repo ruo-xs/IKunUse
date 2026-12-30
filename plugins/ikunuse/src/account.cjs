@@ -137,8 +137,10 @@ function snapshot(identity, limits, usage, error, list) {
   if (list && !active && (!ids.userId || !ids.accountId))
     error = login?.error || '活动登录信息无效或冲突';
   const bucket = limits?.rateLimits ?? limits?.rate_limits;
+  const plan = [account.planType,account.plan_type,bucket?.planType,bucket?.plan_type]
+    .find(value=>typeof value==='string' && value.trim() && value.trim().toLowerCase()!=='unknown');
   return {
-    ...ids, plan: bucket?.planType ?? bucket?.plan_type ?? account.planType ?? account.plan_type,
+    ...ids, plan: plan?.trim(),
     limits: bucket, lifetime: usage?.summary?.lifetimeTokens ?? usage?.summary?.lifetime_tokens, error
   };
 }

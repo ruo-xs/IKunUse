@@ -3,6 +3,7 @@ const { statSync } = require('node:fs');
 const { join } = require('node:path');
 const { createInterface } = require('node:readline');
 const { readAccount } = require('./account.cjs');
+const { quotaLayout } = require('./report.cjs');
 const { defaultDir, ownerKey, withDb, cutoff, history, issue, percent, retention } = require('./meter.cjs');
 const { tasks, quota, enrichTask, observeShort } = require('./tasks.cjs');
 const { createLive } = require('./live.cjs');
@@ -142,7 +143,8 @@ function dashboard(dir, account, checked=Date.now()) {
         r.opening>=end.left && r.sampled<=r.startReset*1000 && (r.state==='active'?at:r.ended??r.updated)<=r.startReset*1000)
       r.delta=Number((r.opening-end.left).toFixed(6));
   }
-  const result={week:current,short,checked:Math.max(at,shortAt),rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
+  const result={quotaLayout:quotaLayout(account.plan),week:current,short,checked:Math.max(at,shortAt),
+    rows:[...rows.values()].sort((a,b)=>b.ts-a.ts)};
   if (localOnly) {
     const turns=[],pending=[];
     for (const r of result.rows) {

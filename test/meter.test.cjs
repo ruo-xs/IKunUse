@@ -119,6 +119,15 @@ test('窗口长度取自接口，周额度也能是主窗口', () => {
   assert.match(windows(account.limits), /5小时额度已用 21%.*重置.*周额度已用 35%/);
   assert.equal(windows({primary:{used_percent:0,window_minutes:10080}}),'周额度已用 0%');
 });
+test('登录账户的明确套餐优先，空白和未知字段不遮盖其他来源', () => {
+  const plan=(identity,limits)=>snapshot({account:{type:'chatgpt',...identity}},{rateLimits:limits}).plan;
+  assert.equal(plan({planType:'prolite'},{planType:'unknown'}),'prolite');
+  assert.equal(plan({plan_type:'plus'},{planType:'pro'}),'plus');
+  assert.equal(plan({planType:'pro'},{plan_type:'plus'}),'pro');
+  assert.equal(plan({planType:'  ',plan_type:'plus'},{plan_type:'pro'}),'plus');
+  assert.equal(plan({planType:' Unknown '},{planType:0,plan_type:'prolite'}),'prolite');
+  assert.equal(plan({planType:'team'},{planType:'plus'}),'team');
+});
 test('同会话多轮和子线程交错，按宿主最后一条匹配的合计统计', async t => {
   const dir = temp(t);
   const event = fixture(dir,[meta,record(12),record(100),record(999,{thread_id:'other'}),
